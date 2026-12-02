@@ -34,6 +34,17 @@ except ImportError:
 
 st.set_page_config(page_title="Product Master Upload", page_icon="📦", layout="wide")
 
+
+def setting(name: str) -> str:
+    """ODOO_URL / ODOO_DB from the environment, .env, or Streamlit Cloud secrets."""
+    value = os.getenv(name, "")
+    if not value:
+        try:
+            value = str(st.secrets.get(name, "") or st.secrets.get("odoo", {}).get(name.split("_", 1)[1].lower(), ""))
+        except Exception:
+            value = ""
+    return value.strip()
+
 STATUS_COLORS = {core.CREATE: "#d4f4dd", core.UPDATE: "#fff1c2", core.ERROR: "#ffd6d6",
                  core.SAME: "#eeeeee", core.SKIP: "#eeeeee"}
 
@@ -62,10 +73,10 @@ def login_screen():
              "check what will change, then write it to Odoo.")
     col, _ = st.columns([1, 1])
     with col:
-        url = st.text_input("Odoo URL", value=st.session_state.get("last_url", os.getenv("ODOO_URL", "")),
+        url = st.text_input("Odoo URL", value=st.session_state.get("last_url", setting("ODOO_URL")),
                             placeholder="https://your-db.odoo.com").strip().rstrip("/")
         dbs = databases_on(url) if url.startswith(("http://", "https://")) else []
-        wanted = st.session_state.get("last_db", os.getenv("ODOO_DB", ""))
+        wanted = st.session_state.get("last_db", setting("ODOO_DB"))
         if dbs:
             db = st.selectbox("Database", dbs, index=dbs.index(wanted) if wanted in dbs else 0)
         else:
