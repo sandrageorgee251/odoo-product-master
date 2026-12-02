@@ -1,0 +1,8 @@
+.env
+__pycache__/
+*.pyc
+.DS_Store
+.qodo/
+*.xlsx
+*.numbers
+.streamlit/secrets.toml

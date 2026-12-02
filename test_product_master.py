@@ -1,0 +1,405 @@
+"""Offline tests with a fake Odoo 16 and 19.  Run:  python test_product_master.py"""
+
+import io
+import itertools
+
+from openpyxl import Workbook
+
+import product_master as core
+
+SEL = {
+    "property_cost_method": [("standard", "Standard Price"), ("fifo", "First In First Out (FIFO)"),
+                             ("average", "Average Cost (AVCO)")],
+    "property_valuation": [("manual_periodic", "Manual"), ("real_time", "Automated")],
+    "purchase_method": [("purchase", "On ordered quantities"), ("receive", "On received quantities")],
+    "invoice_policy": [("order", "Ordered quantities"), ("delivery", "Delivered quantities")],
+    "tracking": [("serial", "By Unique Serial Number"), ("lot", "By Lots"), ("none", "By Quantity")],
+}
+M2O = {"categ_id": "product.category", "parent_id": "product.category", "uom_id": "uom.uom", "uom_po_id": "uom.uom",
+       "attribute_id": "product.attribute", "product_tmpl_id": "product.template",
+       "property_account_income_categ_id": "account.account", "property_account_expense_categ_id": "account.account",
+       "property_stock_valuation_account_id": "account.account", "property_stock_journal": "account.journal"}
+
+
+def match(rec, dom):
+    def term(t):
+        f, op, v = t
+        val = rec.get(f)
+        if isinstance(val, list) and f not in ("value_ids", "product_template_attribute_value_ids"):
+            val = val[0] if val else False
+        if op == "=":
+            return val == v
+        if op == "in":
+            return val in v
+        if op == "like":
+            return isinstance(val, str) and v in val
+        raise NotImplementedError(op)
+
+    def ev(i):
+        if dom[i] == "|":
+            a, i = ev(i + 1)
+            b, i = ev(i)
+            return a or b, i
+        return term(dom[i]), i + 1
+
+    i, ok = 0, True
+    while i < len(dom):
+        r, i = ev(i)
+        ok = ok and r
+    return ok
+
+
+class FakeOdoo:
+    def __init__(self, version=19):
+        self.version = version
+        self.next_id = 1000
+        self.db = {
+            "res.lang": [{"id": 1, "code": "ar_001"}],
+            "uom.uom": [{"id": 1, "name": "Units"}, {"id": 2, "name": "kg"}, {"id": 3, "name": "m"}],
+            "account.account": [{"id": 11, "code": "400100", "name": "Sales"},
+                                {"id": 12, "code": "500100", "name": "Cost of goods"},
+                                {"id": 13, "code": "110300", "name": "Stock Valuation"}],
+            "account.journal": [{"id": 21, "name": "Inventory Valuation", "code": "STJ"}],
+            "product.category": [{"id": 1, "name": "All", "complete_name": "All", "parent_id": False,
+                                  "property_cost_method": "standard", "property_valuation": "manual_periodic",
+                                  "property_account_income_categ_id": False,
+                                  "property_account_expense_categ_id": False,
+                                  "property_stock_valuation_account_id": False, "property_stock_journal": False}],
+            "product.attribute": [{"id": 31, "name": "Size", "create_variant": "always"}],
+            "product.attribute.value": [{"id": 41, "name": "100mm", "attribute_id": [31, "Size"], "sequence": 1}],
+            "product.template": [],
+            "product.product": [],
+            "product.template.attribute.line": [],
+            "product.template.attribute.value": [],
+        }
+        self.ar_names = {}
+        # an existing simple product
+        self._create_template({"name": "Cement", "default_code": "CEM-01", "list_price": 100.0,
+                               "uom_id": 2, "categ_id": 1, "standard_price": 70.0})
+
+    # ---------------------------------------------------------------- fields
+    def fields(self, model):
+        def f(name, typ="char", **kw):
+            return name, dict(type=typ, string=name, **kw)
+        if model == "product.template":
+            out = dict([f("name"), f("default_code"), f("barcode"), f("description_sale", "text"),
+                        f("categ_id", "many2one", relation="product.category"), f("list_price", "float"),
+                        f("standard_price", "float"), f("uom_id", "many2one", relation="uom.uom"),
+                        f("purchase_ok", "boolean"), f("sale_ok", "boolean"),
+                        f("purchase_method", "selection", selection=SEL["purchase_method"]),
+                        f("invoice_policy", "selection", selection=SEL["invoice_policy"]),
+                        f("tracking", "selection", selection=SEL["tracking"]),
+                        f("product_variant_count", "integer")])
+            if self.version >= 18:
+                out.update([f("type", "selection", selection=[("consu", "Goods"), ("service", "Service"),
+                                                               ("combo", "Combo")]), f("is_storable", "boolean")])
+            else:
+                out.update([f("uom_po_id", "many2one", relation="uom.uom"),
+                            f("type", "selection", selection=[("consu", "Consumable"), ("service", "Service"),
+                                                               ("product", "Storable Product")]),
+                            f("detailed_type", "selection", selection=[("consu", "Consumable"), ("service", "Service"),
+                                                                        ("product", "Storable Product")])])
+            return out
+        if model == "product.category":
+            out = dict([f("name"), f("complete_name"), f("parent_id", "many2one", relation="product.category")])
+            for k in ("property_cost_method", "property_valuation"):
+                out[k] = {"type": "selection", "string": k, "selection": SEL[k]}
+            for k in ("property_account_income_categ_id", "property_account_expense_categ_id",
+                      "property_stock_valuation_account_id"):
+                out[k] = {"type": "many2one", "string": k, "relation": "account.account"}
+            out["property_stock_journal"] = {"type": "many2one", "string": "j", "relation": "account.journal"}
+            return out
+        return {"x": {}} if model in self.db else {}
+
+    # ---------------------------------------------------------------- helpers
+    def _id(self):
+        self.next_id += 1
+        return self.next_id
+
+    def _name(self, model, rid):
+        rec = next(r for r in self.db[model] if r["id"] == rid)
+        return rec.get("complete_name") or rec["name"]
+
+    def _norm(self, model, vals):
+        out = {}
+        for k, v in vals.items():
+            if k in M2O and isinstance(v, int) and not isinstance(v, bool):
+                out[k] = [v, self._name(M2O[k], v)]
+            else:
+                out[k] = v
+        return out
+
+    def _create_template(self, vals):
+        vals = dict(vals)
+        tid = self._id()
+        variant = {"id": self._id(), "product_tmpl_id": [tid, vals["name"]], "active": True,
+                   "default_code": vals.pop("default_code", False), "barcode": vals.pop("barcode", False),
+                   "standard_price": vals.pop("standard_price", 0.0), "product_template_attribute_value_ids": []}
+        lines = vals.pop("attribute_line_ids", [])
+        rec = {"id": tid, "attribute_line_ids": [], "categ_id": [1, "All"], "uom_id": [1, "Units"],
+               "purchase_ok": True, "sale_ok": True, "type": "consu", "is_storable": False, "detailed_type": "consu",
+               "tracking": "none", "list_price": 1.0, "description_sale": False}
+        rec.update(self._norm("product.template", vals))
+        if self.version < 18 and "detailed_type" in vals:
+            rec["type"] = vals["detailed_type"]
+        self.db["product.template"].append(rec)
+        self.db["product.product"].append(variant)
+        if lines:
+            self._lines(rec, lines)
+        return tid
+
+    def _lines(self, tmpl, cmds):
+        for cmd in cmds:
+            if cmd[0] == 0:
+                lid = self._id()
+                vids = cmd[2]["value_ids"][0][2]
+                self.db["product.template.attribute.line"].append(
+                    {"id": lid, "product_tmpl_id": [tmpl["id"], tmpl["name"]],
+                     "attribute_id": self._norm("x", {"attribute_id": cmd[2]["attribute_id"]})["attribute_id"],
+                     "value_ids": list(vids)})
+            elif cmd[0] == 1:
+                ln = next(l for l in self.db["product.template.attribute.line"] if l["id"] == cmd[1])
+                for c in cmd[2]["value_ids"]:
+                    if c[1] not in ln["value_ids"]:
+                        ln["value_ids"].append(c[1])
+        self._regen(tmpl)
+
+    def _ptav(self, tmpl_id, vid):
+        for p in self.db["product.template.attribute.value"]:
+            if p["product_tmpl_id"] == tmpl_id and p["value_id"] == vid:
+                return p["id"]
+        val = next(v for v in self.db["product.attribute.value"] if v["id"] == vid)
+        pid = self._id()
+        self.db["product.template.attribute.value"].append(
+            {"id": pid, "product_tmpl_id": tmpl_id, "value_id": vid, "attribute_id": val["attribute_id"],
+             "name": val["name"]})
+        return pid
+
+    def _regen(self, tmpl):
+        lines = [l for l in self.db["product.template.attribute.line"] if l["product_tmpl_id"][0] == tmpl["id"]]
+        combos = [frozenset(self._ptav(tmpl["id"], v) for v in c)
+                  for c in itertools.product(*[l["value_ids"] for l in lines])]
+        variants = [p for p in self.db["product.product"] if p["product_tmpl_id"][0] == tmpl["id"]]
+        have = {frozenset(p["product_template_attribute_value_ids"]): p for p in variants}
+        bare = [p for p in variants if not p["product_template_attribute_value_ids"] and p["active"]]
+        for c in combos:
+            if c in have:
+                continue
+            if bare:
+                p = bare.pop()
+                p["product_template_attribute_value_ids"] = sorted(c)
+            else:
+                self.db["product.product"].append(
+                    {"id": self._id(), "product_tmpl_id": [tmpl["id"], tmpl["name"]], "active": True,
+                     "default_code": False, "barcode": False, "standard_price": 0.0,
+                     "product_template_attribute_value_ids": sorted(c)})
+        for p in bare:
+            p["active"] = False
+
+    def _computed(self, model, rec):
+        rec = dict(rec)
+        if model == "product.template":
+            vs = [p for p in self.db["product.product"] if p["product_tmpl_id"][0] == rec["id"] and p["active"]]
+            rec["product_variant_count"] = len(vs)
+            rec["default_code"] = vs[0]["default_code"] if len(vs) == 1 else False
+            rec["barcode"] = vs[0]["barcode"] if len(vs) == 1 else False
+            rec["standard_price"] = vs[0]["standard_price"] if len(vs) == 1 else 0.0
+        if model == "product.category":
+            rec["complete_name"] = rec.get("complete_name") or rec["name"]
+        return rec
+
+    # ---------------------------------------------------------------- API
+    def search_read_all(self, model, domain, fields, order="id", context=None):
+        out = []
+        for r in self.db[model]:
+            r2 = self._computed(model, r)
+            if model == "product.product" and not r2.get("active", True):
+                continue
+            if match(r2, domain):
+                if context and context.get("lang") and (model, r["id"]) in self.ar_names:
+                    r2["name"] = self.ar_names[(model, r["id"])]
+                out.append({k: r2.get(k, False) for k in set(fields) | {"id"}})
+        return out
+
+    def call(self, model, method, *args, **kw):
+        if method == "read":
+            return [{k: self._computed(model, r).get(k, False) for k in kw["fields"] + ["id"]}
+                    for r in self.db[model] if r["id"] in args[0]]
+        if method == "create":
+            vals = args[0]
+            if model == "product.template":
+                return self._create_template(vals)
+            rec = {"id": self._id(), **self._norm(model, vals)}
+            if model == "product.category":
+                parent = rec.get("parent_id")
+                rec["complete_name"] = f"{parent[1]} / {rec['name']}" if parent else rec["name"]
+                for k in self.fields(model):
+                    rec.setdefault(k, False)
+            self.db[model].append(rec)
+            return rec["id"]
+        if method == "write":
+            ids, vals = args
+            if kw.get("context", {}).get("lang"):
+                for i in ids:
+                    self.ar_names[(model, i)] = vals["name"]
+                return True
+            for r in self.db[model]:
+                if r["id"] not in ids:
+                    continue
+                if model == "product.template":
+                    vals = dict(vals)
+                    lines = vals.pop("attribute_line_ids", None)
+                    vs = [p for p in self.db["product.product"] if p["product_tmpl_id"][0] == r["id"]]
+                    for k in ("default_code", "barcode", "standard_price"):
+                        if k in vals:
+                            v = vals.pop(k)
+                            if len(vs) == 1:
+                                vs[0][k] = v
+                    r.update(self._norm(model, vals))
+                    if lines:
+                        self._lines(r, lines)
+                else:
+                    r.update(self._norm(model, vals))
+            return True
+        raise NotImplementedError(method)
+
+
+# --------------------------------------------------------------------------- #
+def workbook() -> bytes:
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Product Categories"
+    ws.append(["Name of the Category", "The name of the category that it will fall under", "How valued", "", "", "", "", ""])
+    ws.append(["Category Name", "Parent Category", "Costing Method", "Inventory Valuation Method", "Income Account",
+               "Expense Account", "Stock Valuation Account", "Stock Journal"])
+    ws.append(["Chillers", "All / HVAC", "First In First Out (FIFO)", "Automated", "400100", "500100 Cost of goods",
+               "110300", "Inventory Valuation"])
+    ws.append(["HVAC", "All", "Average Cost (AVCO)", "Automated", "400100", "500100", "110300", "Inventory Valuation"])
+    ws.append(["Broken", "All / Nowhere", "FIFO", "", "", "", "", ""])
+    ws.append(["Pipes", "All", "Wrong method", "", "999999", "", "", ""])
+
+    ws = wb.create_sheet("Products List")
+    ws.append(["Product Name", "Product Description", "Internal Reference", "Product Barcode", "Product Type",
+               "Product Attributes", "Attributes Values", "Track Inventory", "Is this item tracked ?",
+               "Product Category", "Sale Price", "Cost", "Sale Unit of Measure", "Purchase Unit of Measure",
+               "Can this item be purchased", "Can this item be sold", "Purchase Control Policy",
+               "Sales Invoice Policy"])
+    ws.append(["Chiller unit", "Air-cooled chiller", 2499230101, "622100", "Goods", "", "", "Yes", "By Lots",
+               "All / HVAC / Chillers", 1000, 800, "Units", "Units", "Yes", "Yes", "On received quantities",
+               "Delivered quantities"])
+    ws.append(["Duct pipe", "", "", "", "Goods", "Size; Material", "100mm, 200mm; Steel, Galv", "Yes", "No",
+               "Chillers", 50, 30, "m", "m", "Yes", "No", "On ordered quantities", "Ordered quantities"])
+    ws.append(["Installation", "", "SRV-1", "", "Service", "", "", "", "", "All", 500, "", "Units", "", "No", "Yes",
+               "", "Ordered quantities"])
+    ws.append(["Cement", "", "CEM-01", "", "", "", "", "", "", "", 120, "", "", "", "", "", "", ""])
+    ws.append(["Bad unit", "", "BAD-1", "", "Goods", "", "", "No", "By Lots", "All", 1, "", "Boxes", "", "", "", "", ""])
+
+    ws = wb.create_sheet("Attributes")
+    ws.append(["Odoo Attribute", "Odoo Value", "Sequence", "Source Attr Code", "Source Attribute Name",
+               "Source Value Code", "Source Value (as received)", "Attribute (Arabic)", "Value (Arabic)",
+               "Used by Templates"])
+    ws.append(["Size", "100mm", 1, "S", "size", "1", "100 mm", "المقاس", "100 مم", 1])
+    ws.append(["Size", "200mm", 2, "S", "size", "2", "200 mm", "المقاس", "200 مم", 1])
+    ws.append(["Material", "Steel", 1, "M", "mat", "1", "steel", "الخامة", "حديد", 1])
+    ws.append(["Material", "Galv", 2, "M", "mat", "2", "galv", "الخامة", "مجلفن", 1])
+
+    ws = wb.create_sheet("Variants")
+    ws.append(["Template Ref", "Product Template (name on Products List)", "Variant Internal Reference (default_code)",
+               "Source Item Name", "Attribute 1", "Value 1", "Attribute 2", "Value 2", "Attribute 3", "Value 3",
+               "Variant Values (Odoo format)", "Unit of Measure", "Import Status", "Notes", "Items under Template",
+               "Source Row (Mech File)"])
+    ws.append(["HVA-001", "Chiller unit", 2499230101, "Chiller unit", "", "", "", "", "", "", "", "Units",
+               "Ready (single-variant)", "Internal Reference also set on Products List", 1, 3])
+    ws.append(["HVA-002", "Duct pipe", "DP-100-S", "", "Size", "100mm", "Material", "Steel", "", "", "", "m", "Ready", "", 3, 4])
+    ws.append(["HVA-002", "Duct pipe", "DP-200-S", "", "Size", "200mm", "Material", "Steel", "", "", "", "m", "Ready", "", 3, 5])
+    ws.append(["HVA-002", "Duct pipe", "DP-100-G", "", "", "", "", "", "", "", "Size: 100mm, Material: Galv", "m", "Ready", "", 3, 6])
+    ws.append(["HVA-002", "Duct pipe", "DP-XX", "", "Size", "300mm", "", "", "", "", "", "m", "On hold - duplicate", "", 3, 7])
+
+    ws = wb.create_sheet("Data Review")
+    ws.append(["#", "Severity", "Area", "Ref / Code", "Item", "Finding", "Action Taken / Required"])
+    ws.append([1, "High", "Variants", "HVA-002", "Duct pipe", "Row 7 duplicates row 4", "Put on hold"])
+    buf = io.BytesIO()
+    wb.save(buf)
+    return buf.getvalue()
+
+
+def by_label(items, text):
+    hits = [i for i in items if text in i.label]
+    assert len(hits) == 1, (text, [i.label for i in items])
+    return hits[0]
+
+
+def run(version):
+    odoo = FakeOdoo(version)
+    book = core.read_workbook(workbook())
+    assert set(book.sheets) == {"categories", "products", "attributes", "variants", "findings"}, book.sheets.keys()
+    assert book.sheets["categories"].header_row == 2
+    plan = core.build_plan(odoo, book, archive_unlisted=True, arabic=True)
+
+    cats = {i.label: i for i in plan.categories}
+    assert cats["All / HVAC"].status == core.CREATE, cats["All / HVAC"]
+    assert cats["All / HVAC / Chillers"].status == core.CREATE, cats["All / HVAC / Chillers"]
+    assert [i.label for i in plan.categories][:2] == ["All / HVAC", "All / Pipes"]   # parents first
+    assert cats["All / Nowhere / Broken"].status == core.ERROR
+    assert cats["All / Pipes"].status == core.CREATE and "Wrong method" in cats["All / Pipes"].message
+    assert "property_cost_method" not in cats["All / Pipes"].vals
+    assert cats["All / HVAC / Chillers"].vals["property_cost_method"] == "fifo"
+    assert cats["All / HVAC / Chillers"].vals["property_account_expense_categ_id"] == 12
+
+    assert by_label(plan.attributes, "Size: 100mm").status == core.UPDATE        # Arabic name added
+    assert by_label(plan.attributes, "Material: Steel").status == core.CREATE
+
+    chiller = by_label(plan.products, "Chiller unit")
+    duct = by_label(plan.products, "Duct pipe")
+    cement = by_label(plan.products, "Cement")
+    assert chiller.status == core.CREATE, chiller
+    assert duct.status == core.CREATE and duct.data["multi"], duct
+    assert "default_code" not in duct.vals
+    assert cement.status == core.UPDATE and cement.vals == {"list_price": 120.0}, cement
+    bad = by_label(plan.products, "Bad unit")
+    assert bad.status == core.ERROR and "Boxes" in bad.message and "Track Inventory" in bad.message, bad.message
+    if version >= 18:
+        assert chiller.vals["type"] == "consu" and chiller.vals["is_storable"] is True
+        assert "uom_po_id" not in chiller.vals
+    else:
+        assert chiller.vals["detailed_type"] == "product" and chiller.vals["uom_po_id"] == 1
+    assert chiller.vals["tracking"] == "lot" and chiller.vals["purchase_method"] == "receive"
+    assert isinstance(chiller.vals["categ_id"], core.Ref)
+    srv = by_label(plan.products, "Installation")
+    assert srv.status == core.CREATE and srv.vals[("type" if version >= 18 else "detailed_type")] == "service"
+
+    g = plan.groups["duct pipe"]
+    assert g.line.status == core.CREATE and "archived" in g.line.message, g.line
+    statuses = sorted(v.status for v in g.variants)
+    assert statuses == [core.CREATE] * 3 + [core.SKIP], statuses
+    single = plan.groups["chiller unit"].variants[0]
+    assert single.status == core.CREATE and "Products List" in single.message, single
+
+    core.apply_plan(odoo, plan)
+    failed = [(i.section, i.label, i.result) for i in plan.all_items() if i.result.startswith("Failed")]
+    assert not failed, failed
+
+    cat = next(c for c in odoo.db["product.category"] if c["name"] == "Chillers")
+    assert cat["complete_name"] == "All / HVAC / Chillers" and cat["property_valuation"] == "real_time"
+    tmpl = next(t for t in odoo.db["product.template"] if t["name"] == "Duct pipe")
+    active = [p for p in odoo.db["product.product"] if p["product_tmpl_id"][0] == tmpl["id"] and p["active"]]
+    assert sorted(p["default_code"] for p in active) == ["DP-100-G", "DP-100-S", "DP-200-S"], active
+    assert all(p["standard_price"] == 30 for p in active)
+    ch = next(t for t in odoo.db["product.template"] if t["name"] == "Chiller unit")
+    ch_v = next(p for p in odoo.db["product.product"] if p["product_tmpl_id"][0] == ch["id"])
+    assert ch_v["default_code"] == "2499230101" and ch_v["standard_price"] == 800
+    assert ch["categ_id"][0] == cat["id"]
+    assert odoo.ar_names[("product.attribute.value", 41)] == "100 مم"
+    assert core.results_bytes(plan)[:2] == b"PK"
+
+    # Uploading the same file again changes nothing.
+    again = core.build_plan(odoo, core.read_workbook(workbook()), archive_unlisted=True, arabic=True)
+    changes = [(i.section, i.label, i.changes) for i in again.all_items() if i.status in core.WRITE]
+    assert not changes, changes
+    print(f"Odoo {version}: ok  ({plan.to_write} writes planned, second upload: no changes)")
+
+
+if __name__ == "__main__":
+    for v in (19, 16):
+        run(v)
+    print("all tests passed")
