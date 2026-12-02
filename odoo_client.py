@@ -53,6 +53,11 @@ class OdooClient:
         self.company_name = user["company_id"][1] if user.get("company_id") else ""
 
     def call(self, model: str, method: str, *args, **kwargs):
+        # Work in English so names match the workbook even when the user's Odoo language is Arabic.
+        # (An explicit context, e.g. {'lang': 'ar_001'} for Arabic names, still wins.)
+        ctx = dict(kwargs.get("context") or {})
+        ctx.setdefault("lang", "en_US")
+        kwargs = dict(kwargs, context=ctx)
         for attempt in range(1, RETRIES + 1):
             try:
                 return self.models.execute_kw(self.db, self.uid, self.api_key, model, method, list(args), kwargs)

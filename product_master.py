@@ -517,7 +517,8 @@ class Env:
             hits = [u for u in self._uoms if alt and u["name"].lower() == alt]
         if len(hits) == 1:
             return hits[0]["id"], hits[0]["name"]
-        raise ValueError(f"Unit of measure '{raw}' is not in Odoo")
+        names = ", ".join(sorted(u["name"] for u in self._uoms)[:25]) or "none (check access rights)"
+        raise ValueError(f"Unit of measure '{raw}' is not in Odoo (Odoo has: {names})")
 
     def category(self, raw: str) -> tuple[int | Ref, str]:
         key = path_key(raw)
