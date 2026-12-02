@@ -143,6 +143,15 @@ SYNONYMS = {
                  "serial": "serial", "serial number": "serial", "by serial number": "serial",
                  "by unique serial number": "serial", "serial numbers": "serial", "unique serial number": "serial"},
 }
+# Standard Odoo units by their fixed XML IDs (module 'uom').
+UOM_XMLIDS = {
+    "units": "product_uom_unit", "unit": "product_uom_unit", "unit(s)": "product_uom_unit", "pcs": "product_uom_unit",
+    "no.": "product_uom_unit", "dozens": "product_uom_dozen", "kg": "product_uom_kgm", "g": "product_uom_gram",
+    "t": "product_uom_ton", "ton": "product_uom_ton", "m": "product_uom_meter", "cm": "product_uom_cm",
+    "mm": "product_uom_millimeter", "km": "product_uom_km", "m²": "product_uom_square_meter",
+    "m2": "product_uom_square_meter", "m³": "product_uom_cubic_meter", "m3": "product_uom_cubic_meter",
+    "l": "product_uom_litre", "hours": "product_uom_hour", "days": "product_uom_day",
+}
 SKIP_STATUS = ("skip", "hold", "do not", "don't", "dont", "exclude", "not ready", "pending", "duplicate", "cancel")
 
 
@@ -441,7 +450,7 @@ class Env:
         self.version = getattr(odoo, "version", 0)
         self.tf = odoo.fields("product.template")
         self.cf = odoo.fields("product.category")
-        self._accounts = self._journals = self._uoms = None
+        self._accounts = self._journals = self._uoms = self._uom_xmlids = None
         self.ar_lang = self._arabic_lang()
         # filled while planning
         self.cat_by_path: dict[str, dict] = {}
@@ -517,6 +526,20 @@ class Env:
             hits = [u for u in self._uoms if alt and u["name"].lower() == alt]
         if len(hits) == 1:
             return hits[0]["id"], hits[0]["name"]
+        # Fall back on Odoo's fixed IDs for standard units (independent of language and spelling).
+        xid = UOM_XMLIDS.get(s)
+        if xid:
+            if self._uom_xmlids is None:
+                try:
+                    rows = self.odoo.search_read_all("ir.model.data", [("module", "=", "uom"), ("model", "=", "uom.uom")],
+                                                     ["name", "res_id"])
+                    self._uom_xmlids = {r["name"]: r["res_id"] for r in rows}
+                except Exception:
+                    self._uom_xmlids = {}
+            rid = self._uom_xmlids.get(xid)
+            if rid:
+                name = next((u["name"] for u in self._uoms if u["id"] == rid), raw)
+                return rid, name
         names = ", ".join(sorted(u["name"] for u in self._uoms)[:25]) or "none (check access rights)"
         raise ValueError(f"Unit of measure '{raw}' is not in Odoo (Odoo has: {names})")
 

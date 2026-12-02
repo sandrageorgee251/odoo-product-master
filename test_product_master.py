@@ -399,7 +399,25 @@ def run(version):
     print(f"Odoo {version}: ok  ({plan.to_write} writes planned, second upload: no changes)")
 
 
+def test_units_by_xmlid():
+    """Units whose names come back translated are still found through their fixed XML IDs."""
+    odoo = FakeOdoo(19)
+    odoo.db["uom.uom"] = [{"id": 1, "name": "وحدات"}, {"id": 2, "name": "كجم"}, {"id": 3, "name": "م"}]
+    odoo.db["ir.model.data"] = [{"id": 1, "module": "uom", "model": "uom.uom", "name": "product_uom_unit", "res_id": 1},
+                                {"id": 2, "module": "uom", "model": "uom.uom", "name": "product_uom_kgm", "res_id": 2},
+                                {"id": 3, "module": "uom", "model": "uom.uom", "name": "product_uom_meter", "res_id": 3}]
+    env = core.Env(odoo)
+    assert env.uom("Units")[0] == 1 and env.uom("kg")[0] == 2 and env.uom("m")[0] == 3
+    try:
+        env.uom("Boxes")
+        raise AssertionError("Boxes should not match")
+    except ValueError as exc:
+        assert "Odoo has:" in str(exc)
+    print("units by XML ID: ok")
+
+
 if __name__ == "__main__":
+    test_units_by_xmlid()
     for v in (19, 16):
         run(v)
     print("all tests passed")
