@@ -8,8 +8,8 @@ press **Write**.
 ## Run
 
 ```bash
-cd "/Users/sandrageorge/Desktop/Nextep labor app/odoo-product-master"
-~/.venvs/odoo-po-analytic/bin/streamlit run app.py --server.port 8503
+pip install -r requirements.txt
+streamlit run app.py --server.port 8503
 ```
 
 Open http://localhost:8503, type the Odoo URL and database, and sign in with your Odoo login and
@@ -40,7 +40,7 @@ cost on every variant.
 - Product Type: *Goods / Service / Combo*, or *Storable*. With *Track Inventory = Yes* it becomes a
   storable product (Odoo 16–17: "Storable Product"; Odoo 18–19: Goods + Track Inventory).
 - *Purchase Unit of Measure* is written on Odoo 16–18. Odoo 19 keeps the purchase unit on vendor
-  lines, so use the Purchase Units app (`../odoo-uom-purchase`) for that.
+  lines, so set it there (for example with a separate purchase-units tool).
 - Multi-variant products get their Internal Reference per variant from the Variants sheet.
 - Rows whose *Import Status* says hold / skip / duplicate / pending / exclude are skipped.
 - Category accounts are company-specific: they're saved for the company you're signed in to.
@@ -48,7 +48,7 @@ cost on every variant.
 ## Tests
 
 ```bash
-~/.venvs/odoo-po-analytic/bin/python test_product_master.py
+python test_product_master.py
 ```
 
 Runs the whole flow against a fake Odoo 16 and 19 (no real Odoo needed).
