@@ -228,6 +228,12 @@ def norm(s) -> str:
     return re.sub(r"\s+", " ", s).strip()
 
 
+def vkey(s) -> str:
+    """Attribute value key: case, spaces and inch-mark style don't count ('10 mm' = '10mm', 3'' = 3")."""
+    s = str(s or "").lower().replace("''", '"').replace("”", '"').replace("“", '"').replace("″", '"')
+    return re.sub(r"\s+", "", s)
+
+
 def no_paren(s: str) -> str:
     return re.sub(r"\s+", " ", re.sub(r"\(.*?\)", " ", s)).strip()
 
@@ -952,7 +958,7 @@ def plan_attributes(plan: Plan):
     for v in odoo.search_read_all("product.attribute.value", [], ["id", "name", "attribute_id", "sequence"]):
         attr = attr_key.get(m2o_id(v["attribute_id"]))
         if attr:
-            env.val_by_key.setdefault((attr, v["name"].strip().lower()), v)
+            env.val_by_key.setdefault((attr, vkey(v["name"])), v)
     if not sheet:
         return
     ar_attr, ar_val = {}, {}
@@ -970,7 +976,7 @@ def plan_attributes(plan: Plan):
         if not aname or not vname:
             it.fail("Attribute and Value are both needed")
             continue
-        a, v = aname.lower(), vname.lower()
+        a, v = aname.lower(), vkey(vname)
         if (a, v) in seen:
             it.fail(f"Same value as row {seen[(a, v)]}")
             continue
@@ -1411,7 +1417,7 @@ def plan_variants(plan: Plan):
             for a, vals in p.data["attrs"].items():
                 slot = g.wanted.setdefault(a.lower(), (a, {}))
                 for v in vals:
-                    slot[1].setdefault(v.lower(), v)
+                    slot[1].setdefault(vkey(v), v)
 
     seen_ref: dict[str, str] = {}
     for line, d in (sheet.rows if sheet else []):
@@ -1441,7 +1447,7 @@ def plan_variants(plan: Plan):
                 it.fail(f"Variant Internal Reference also used for {seen_ref[ref]}")
                 continue
             seen_ref[ref] = it.label
-        combo = frozenset((a.lower(), v.lower()) for a, v in pairs)
+        combo = frozenset((a.lower(), vkey(v)) for a, v in pairs)
         if len(combo) != len(pairs) or len({a for a, _ in combo}) != len(pairs):
             it.fail("The same attribute is listed twice")
             continue
@@ -1453,7 +1459,7 @@ def plan_variants(plan: Plan):
             g.listed.add(combo)
             for a, v in pairs:
                 slot = g.wanted.setdefault(a.lower(), (a, {}))
-                slot[1].setdefault(v.lower(), v)
+                slot[1].setdefault(vkey(v), v)
         uom = text(d.get("uom"))
         p = prod_by_name.get(g.key)
         if uom and p is not None and p.status != ERROR:
@@ -1599,7 +1605,7 @@ def read_variants(odoo, tmpl_ids) -> dict[int, dict]:
     ptav = {}
     for chunk in chunks(ptav_ids):
         for r in odoo.call("product.template.attribute.value", "read", chunk, fields=["attribute_id", "name"]):
-            ptav[r["id"]] = (m2o_name(r["attribute_id"]).strip().lower(), (r["name"] or "").strip().lower())
+            ptav[r["id"]] = (m2o_name(r["attribute_id"]).strip().lower(), vkey(r["name"]))
     for p in prods:
         combo = frozenset(ptav[i] for i in p["product_template_attribute_value_ids"] if i in ptav)
         out.setdefault(m2o_id(p["product_tmpl_id"]), {})[combo] = p
