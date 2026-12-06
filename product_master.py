@@ -1477,11 +1477,16 @@ def plan_variants(plan: Plan):
     tmpl_ids = sorted({g.tmpl for g in groups.values() if isinstance(g.tmpl, int)})
     lines_by_tmpl: dict[int, list[dict]] = {}
     variants_by_tmpl: dict[int, dict] = {}
+    archived_by_tmpl: dict[int, dict] = {}
     if tmpl_ids:
         for ln in odoo.search_read_all("product.template.attribute.line", [("product_tmpl_id", "in", tmpl_ids)],
                                        ["id", "product_tmpl_id", "attribute_id", "value_ids"]):
             lines_by_tmpl.setdefault(m2o_id(ln["product_tmpl_id"]), []).append(ln)
         variants_by_tmpl = read_variants(odoo, tmpl_ids)
+        try:
+            archived_by_tmpl = read_variants(odoo, tmpl_ids, archived=True)
+        except Exception:
+            archived_by_tmpl = {}
     val_name = {v["id"]: k for k, v in env.val_by_key.items()}       # value id -> (attr, val) lower
     attr_name = {a["id"]: k for k, a in env.attr_by_name.items()}
 
@@ -1589,6 +1594,11 @@ def plan_variants(plan: Plan):
                     v.changes.append("Single variant, created with the product")
                 continue
             cur = current_variants.get(combo)
+            if not cur and isinstance(g.tmpl, int) and combo in archived_by_tmpl.get(g.tmpl, {}):
+                cur = archived_by_tmpl[g.tmpl][combo]
+                v.data["restore"] = True
+                v.data["extra_write"] = True
+                v.changes.append("Archived in Odoo: restored")
             v.rec_id = cur["id"] if cur else None
             if not cur:
                 v.changes.append("New variant (Odoo creates it from the attribute lines)")
@@ -1627,10 +1637,12 @@ def plan_variants(plan: Plan):
     plan.groups = {k: g for k, g in groups.items()}
 
 
-def read_variants(odoo, tmpl_ids) -> dict[int, dict]:
-    """template id -> {combo (frozenset of (attr lower, val lower)): product.product record}."""
+def read_variants(odoo, tmpl_ids, archived: bool = False) -> dict[int, dict]:
+    """template id -> {combo (frozenset of (attr lower, val lower)): product.product record}.
+    archived=True: the archived variants instead (Odoo keeps them and doesn't create the combination again)."""
     out: dict[int, dict] = {}
-    prods = odoo.search_read_all("product.product", [("product_tmpl_id", "in", list(tmpl_ids))],
+    dom = [("product_tmpl_id", "in", list(tmpl_ids))] + ([("active", "=", False)] if archived else [])
+    prods = odoo.search_read_all("product.product", dom,
                                  ["id", "default_code", "product_tmpl_id", "product_template_attribute_value_ids",
                                   "standard_price"])
     ptav_ids = sorted({i for p in prods for i in p["product_template_attribute_value_ids"]})
@@ -1866,6 +1878,22 @@ def apply_plan(odoo, plan: Plan, progress=None) -> None:
                     v.result = f"Failed: {fault_text(exc)}"
                     tick()
             continue
+        missing = [v.data["combo"] for v in g.variants if v.status in WRITE and v.data.get("combo")
+                   and v.data["combo"] not in current]
+        if missing:
+            # neither active nor archived: ask Odoo to build the template's variants again (rewriting its
+            # attribute lines with the same values makes Odoo create the combinations that are missing)
+            try:
+                archived = read_variants(odoo, [tmpl], archived=True).get(tmpl, {})
+                if any(c not in archived for c in missing):
+                    lns = odoo.search_read_all("product.template.attribute.line", [("product_tmpl_id", "=", tmpl)],
+                                               ["id", "value_ids"])
+                    if lns:
+                        odoo.call("product.template", "write", [tmpl], {"attribute_line_ids": [
+                            (1, ln["id"], {"value_ids": [(4, i) for i in ln["value_ids"]]}) for ln in lns]})
+                        current = read_variants(odoo, [tmpl]).get(tmpl, {})
+            except Exception:
+                pass                    # reported per variant below
         for v in g.variants:
             if v.status not in WRITE:
                 continue
@@ -1873,6 +1901,12 @@ def apply_plan(odoo, plan: Plan, progress=None) -> None:
             def do_variant(v=v, current=current):
                 combo = v.data.get("combo")
                 rec = current.get(combo) if combo else (next(iter(current.values())) if len(current) == 1 else None)
+                if not rec and combo:
+                    # Odoo doesn't create a combination again while an archived variant has it: restore that one
+                    rec = read_variants(odoo, [tmpl], archived=True).get(tmpl, {}).get(combo)
+                    if rec:
+                        odoo.call("product.product", "write", [rec["id"]], {"active": True})
+                        current[combo] = rec
                 if not rec:
                     raise Missing("Odoo did not create this combination (is the attribute set to create variants?)")
                 v.rec_id = rec["id"]

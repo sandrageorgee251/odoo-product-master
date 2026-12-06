@@ -220,7 +220,8 @@ class FakeOdoo:
         out = []
         for r in self.db[model]:
             r2 = self._computed(model, r)
-            if model == "product.product" and not r2.get("active", True):
+            if model == "product.product" and not r2.get("active", True) \
+                    and not any(isinstance(t, (tuple, list)) and t[0] == "active" for t in domain):
                 continue
             if match(r2, domain):
                 if context and context.get("lang") and (model, r["id"]) in self.ar_names:
@@ -578,10 +579,49 @@ def test_codes_moving():
     print("codes moving between products: ok")
 
 
+def test_restore_archived():
+    """A variant archived in Odoo is restored (Odoo never re-creates that combination) and gets its code."""
+    odoo = FakeOdoo(19)
+    def book(codes):
+        w = Workbook(); ws = w.active; ws.title = "Products List"
+        ws.append(["Product Name", "Internal Reference", "Product Type", "Sale Unit of Measure"])
+        ws.append(["Seamless pipe", None, "Goods", "Units"])
+        a = w.create_sheet("Attributes"); a.append(["Odoo Attribute", "Odoo Value"])
+        for v in ("1in", "2in"):
+            a.append(["Pipe Size X", v])
+        vs = w.create_sheet("Variants")
+        vs.append(["Template Ref", "Product Template", "Variant Internal Reference", "Attribute 1", "Value 1"])
+        for v, c in codes:
+            vs.append(["T1", "Seamless pipe", c, "Pipe Size X", v])
+        b = io.BytesIO(); w.save(b)
+        return core.read_workbook(b.getvalue())
+    core.apply_plan(odoo, core.build_plan(odoo, book([("1in", None), ("2in", None)])))
+    for p in odoo.db["product.product"]:
+        if p["product_template_attribute_value_ids"]:
+            p["active"] = False                                  # someone archived the variants
+    plan = core.build_plan(odoo, book([("1in", "S-1"), ("2in", "S-2")]))
+    vs = [x for g in plan.groups.values() for x in g.variants]
+    assert all(x.status == core.UPDATE and "restored" in " ".join(x.changes) for x in vs), [(x.status, x.changes) for x in vs]
+    core.apply_plan(odoo, plan)
+    assert all(not x.result.startswith("Failed") for x in vs), [x.result for x in vs]
+    live = sorted(p["default_code"] for p in odoo.db["product.product"] if p["active"] and p["default_code"])
+    assert [c for c in live if c.startswith("S-")] == ["S-1", "S-2"], live
+    # variants gone completely (not even archived): Odoo is asked to build them again
+    odoo.db["product.product"] = [p for p in odoo.db["product.product"] if not p["product_template_attribute_value_ids"]]
+    plan = core.build_plan(odoo, book([("1in", "S-1"), ("2in", "S-2")]))
+    core.apply_plan(odoo, plan)
+    vs = [x for g in plan.groups.values() for x in g.variants]
+    assert all(not x.result.startswith("Failed") for x in vs), [x.result for x in vs]
+    live = sorted(p["default_code"] for p in odoo.db["product.product"] if p["active"] and p["default_code"])
+    assert [c for c in live if c.startswith("S-")] == ["S-1", "S-2"], live
+    print("archived variants restored: ok")
+
+
 if __name__ == "__main__":
     test_units_by_xmlid()
     test_category_codes()
     test_codes_moving()
+    test_restore_archived()
     for v in (19, 16):
         run(v)
     print("all tests passed")
