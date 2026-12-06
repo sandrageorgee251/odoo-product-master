@@ -73,6 +73,7 @@ SPECS: dict[str, dict[str, list[str]]] = {
     },
     "products": {
         "name": ["product name", "name"],
+        "name_ar": ["product name (arabic)", "arabic product name", "اسم الصنف بالعربية"],
         "description": ["product description", "description", "sales description"],
         "ref": ["internal reference", "default code", "reference", "sku"],
         "barcode": ["product barcode", "barcode"],
@@ -82,6 +83,7 @@ SPECS: dict[str, dict[str, list[str]]] = {
         "track": ["track inventory"],
         "tracking": ["is this item tracked", "tracking", "tracked by", "tracked"],
         "category": ["product category", "category"],
+        "categ_code": ["category code", "product category code"],
         "price": ["sale price", "sales price", "price"],
         "cost": ["cost", "cost price"],
         "uom": ["sale unit of measure", "sales unit of measure", "unit of measure", "uom"],
@@ -491,6 +493,7 @@ class Env:
         # filled while planning
         self.cat_by_path: dict[str, dict] = {}
         self.sheet_cats: dict[str, Item] = {}
+        self.cat_by_code: dict[str, list[dict]] = {}
         self.attr_by_name: dict[str, dict] = {}
         self.val_by_key: dict[tuple, dict] = {}      # (attr lower, val lower) -> value record
         self.sheet_attrs: set[str] = set()
@@ -672,6 +675,11 @@ def plan_categories(plan: Plan):
         + [f for f in env.custom_fields.values() if f]
     cats = env.odoo.search_read_all("product.category", [], fields)
     env.cat_by_path = {path_key(c["complete_name"] or c["name"]): c for c in cats}
+    code_f = env.custom_fields.get("code")
+    if code_f:
+        for c in cats:
+            if c.get(code_f):
+                env.cat_by_code.setdefault(norm(str(c[code_f])), []).append(c)
     if not sheet:
         return
     if {"code", "parent_code"} & set(sheet.columns.values()):
@@ -1137,6 +1145,12 @@ def plan_products(plan: Plan):
     for rec_id, costs in variant_costs.items():
         if rec_id in current:
             current[rec_id]["_variant_costs"] = costs
+    if plan.arabic and ids and any(text(d.get("name_ar")) for _, d in pending):
+        for chunk in chunks(ids):
+            for rec in odoo.call("product.template", "read", chunk, fields=["name"],
+                                 context={"lang": env.ar_lang}):
+                if rec["id"] in current:
+                    current[rec["id"]]["_name_ar"] = rec["name"]
 
     for it, d in pending:
         cur = current.get(it.rec_id) if it.rec_id else None
@@ -1170,6 +1184,11 @@ def product_values(plan: Plan, it: Item, d: dict, cur: dict | None, storable: bo
 
     name = it.data["name"]
     put("name", name, name, "Name")
+    name_ar = get("name_ar")
+    if name_ar and plan.arabic and (cur is None or cur.get("_name_ar") != name_ar):
+        it.data["name_ar"] = name_ar
+        it.data["extra_write"] = True
+        it.changes.append(f"Arabic name: {name_ar}")
     desc = get("description")
     if desc:
         put("description_sale", desc, desc[:60], "Sales Description")
@@ -1257,6 +1276,16 @@ def product_values(plan: Plan, it: Item, d: dict, cur: dict | None, storable: bo
                 errors.append(str(exc))
 
     categ = get("category")
+    ccode = get("categ_code")
+    if ccode and env.custom_fields.get("code"):
+        hits = env.cat_by_code.get(norm(text(ccode)), [])
+        if len(hits) == 1:
+            categ = None
+            put("categ_id", hits[0]["id"], hits[0]["complete_name"], "Category")
+        elif len(hits) > 1:
+            categ = None
+            errors.append(f"Category Code {text(ccode)} is on several categories "
+                          f"(ids {', '.join(str(c['id']) for c in hits)})")
     if categ:
         try:
             cid, shown = env.category(categ)
@@ -1752,6 +1781,9 @@ def apply_plan(odoo, plan: Plan, progress=None) -> None:
                 it.rec_id = odoo.call("product.template", "create", real_vals(it.vals))
                 it.result = f"Created (id {it.rec_id})"
             ids[Ref("tmpl", (it.line,))] = it.rec_id
+            if it.data.get("name_ar"):
+                odoo.call("product.template", "write", [it.rec_id], {"name": it.data["name_ar"]},
+                          context={"lang": env.ar_lang})
         run(it, do)
 
     # 4. attribute lines, variant references, archive unlisted combinations
