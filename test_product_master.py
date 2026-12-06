@@ -71,7 +71,13 @@ class FakeOdoo:
             "product.product": [],
             "product.template.attribute.line": [],
             "product.template.attribute.value": [],
+            "ir.model": [{"id": 77, "model": "product.category"}],
+            "ir.model.fields": [],
+            "ir.ui.view": [],
+            "ir.model.data": [{"id": 9, "module": "product", "name": "product_category_form_view",
+                               "model": "ir.ui.view", "res_id": 500}],
         }
+        self.custom_fields = {}
         self.ar_names = {}
         # an existing simple product
         self._create_template({"name": "Cement", "default_code": "CEM-01", "list_price": 100.0,
@@ -108,6 +114,7 @@ class FakeOdoo:
                       "property_stock_valuation_account_id"):
                 out[k] = {"type": "many2one", "string": k, "relation": "account.account"}
             out["property_stock_journal"] = {"type": "many2one", "string": "j", "relation": "account.journal"}
+            out.update(self.custom_fields)
             return out
         return {"x": {}} if model in self.db else {}
 
@@ -229,6 +236,9 @@ class FakeOdoo:
             vals = args[0]
             if model == "product.template":
                 return self._create_template(vals)
+            if model == "ir.model.fields":
+                assert vals["name"].startswith("x_") and vals["ttype"] == "char"
+                self.custom_fields[vals["name"]] = {"type": "char", "string": vals["field_description"]}
             rec = {"id": self._id(), **self._norm(model, vals)}
             if model == "product.category":
                 parent = rec.get("parent_id")
@@ -416,8 +426,113 @@ def test_units_by_xmlid():
     print("units by XML ID: ok")
 
 
+def f6_workbook() -> bytes:
+    """Like the F6 category sheet: كود الأب / كود البند columns, parent given by its own name only."""
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Prouduct Gategory-PG-Cood-F6"
+    ws.append(["كود الأب", "كود البند", "Control Code", "Parent Category", "Category Name", "Product Category"])
+    rows = [
+        (1, None, None, "Fixed Assets", None, "Fixed Assets"),
+        (1, 101, None, "Fixed Assets", "Hand Tools", "F.A. / Hand Tools"),
+        (1, 105, None, "Fixed Assets", "A / C", "F.A. / A / C"),
+        (2, None, None, "Goods", None, "Goods"),
+        (2, 22, None, "Goods", "Civil", "Goods / Civil"),
+        (22, 2203, None, "Civil", "Concrete", "Goods / Civil / Concrete"),
+        (2203, 220301, "03-01", "Concrete", "Concrete Reinforcement RC", "Goods / Civil / Concrete / Concrete Reinforcement RC"),
+        (22, 2299, None, "Civil", "Civil - Direct Cost", "Goods / Civil / Direct Cost"),
+        (2, 24, None, "Goods", "Mechanical", "Goods / Mechanical"),
+        (24, 2423, None, "Mechanical", "HVAC", "Mechanical / HVAC"),
+        (2423, 242305, "23-05", "HVAC", "HVAC Piping (Chilled / Condenser Water) & Insulation", "Mechanical / HVAC / ..."),
+        (21, 210202, "02-02", "General Preliminaries", "Goods / General Preliminaries / Maintenance Works", "x"),
+        (2, 21, None, "Goods", "General Preliminaries", "Goods / General Preliminaries"),
+        (9, None, None, "Service - Items", None, "Service - Items"),
+        (9, 9201, None, "Service - Items", "Srv - Excavation & Backfill", None),
+        (77, 7701, None, "Nowhere", "Orphan", None),
+    ]
+    for r in rows:
+        ws.append(list(r))
+    out = io.BytesIO()
+    wb.save(out)
+    return out.getvalue()
+
+
+def add_cat(odoo, name, parent=None, **extra):
+    rid = odoo._id()
+    p = next(c for c in odoo.db["product.category"] if c["id"] == parent) if parent else None
+    odoo.db["product.category"].append({"id": rid, "name": name, "parent_id": [p["id"], p["complete_name"]] if p else False,
+                                        "complete_name": f"{p['complete_name']} / {name}" if p else name, **extra})
+    return rid
+
+
+def test_category_codes():
+    """F6 sheet: tree from the codes, existing categories reused, code fields created, second upload clean."""
+    odoo = FakeOdoo(19)
+    fa = add_cat(odoo, "Fixed Assets")
+    tools = add_cat(odoo, "F.A. - Hand Tools", fa)            # found by name under the same parent
+    goods = add_cat(odoo, "Goods")
+    civil = add_cat(odoo, "Civil", goods)
+    add_cat(odoo, "Direct Cost", civil)                        # 'Civil - Direct Cost' finds it
+    book = core.read_workbook(f6_workbook())
+    assert "categories" in book.sheets, book.notes
+    plan = core.build_plan(odoo, book)
+    cats = {i.line: i for i in plan.categories}
+    assert cats[2].label == "Fixed Assets" and cats[2].status == core.UPDATE and cats[2].rec_id == fa, cats[2]
+    assert cats[3].rec_id == tools and "Matched the existing" in cats[3].message, cats[3]
+    assert cats[4].label == "Fixed Assets / A / C" and cats[4].status == core.CREATE, cats[4]   # '/' in a name
+    assert cats[9].rec_id is not None, cats[9]
+    assert cats[10].label == "Goods / Mechanical" and cats[10].status == core.CREATE, cats[10]
+    assert cats[13].label == "Goods / General Preliminaries / Maintenance Works", cats[13]
+    assert cats[17].status == core.ERROR and "7700" not in cats[17].message, cats[17]
+    order = [i.line for i in plan.categories]
+    assert order.index(14) < order.index(13), order               # parent row written first
+    assert odoo.custom_fields == {}
+    core.apply_plan(odoo, plan)
+    failed = [(i.label, i.result) for i in plan.all_items() if i.result.startswith("Failed")]
+    assert not failed, failed
+    assert set(odoo.custom_fields) == {"x_code", "x_parent_code"}
+    assert odoo.db["ir.ui.view"] and odoo.db["ir.ui.view"][0]["inherit_id"] == 500
+    rec = {c["id"]: c for c in odoo.db["product.category"]}
+    assert rec[tools]["x_code"] == "101" and rec[tools]["x_parent_code"] == "1" and rec[tools]["name"] == "F.A. - Hand Tools"
+    mech = next(c for c in odoo.db["product.category"] if c["name"] == "Mechanical")
+    assert mech["parent_id"][0] == goods and mech["x_code"] == "24" and mech["x_parent_code"] == "2"
+    assert rec[fa]["x_code"] == "1" and not rec[fa].get("x_parent_code")
+    piping = next(c for c in odoo.db["product.category"] if c["name"].startswith("HVAC Piping"))
+    assert piping["x_parent_code"] == "2423"
+    for c in odoo.db["product.category"]:          # the fake doesn't recompute paths after a move
+        p = c.get("parent_id")
+        c["complete_name"] = c["name"] if not p else None
+    for _ in range(5):
+        for c in odoo.db["product.category"]:
+            p = c.get("parent_id")
+            if p:
+                par = rec[p[0]]
+                if par["complete_name"]:
+                    c["complete_name"] = f"{par['complete_name']} / {c['name']}"
+    n = len(odoo.db["product.category"])
+    again = core.build_plan(odoo, core.read_workbook(f6_workbook()))
+    changes = [(i.label, i.changes) for i in again.categories if i.status in core.WRITE]
+    assert not changes, changes
+    assert len(odoo.db["product.category"]) == n
+    # a category in the wrong place is found by its code and moved back under its parent
+    mech["parent_id"], mech["complete_name"] = False, "Mechanical"
+    moved = core.build_plan(odoo, core.read_workbook(f6_workbook()))
+    m = next(i for i in moved.categories if i.line == 10)
+    assert m.rec_id == mech["id"] and m.vals.get("parent_id") == goods, m
+    # duplicates in Odoo are reported, not guessed
+    odoo2 = FakeOdoo(19)
+    g = add_cat(odoo2, "Goods")
+    add_cat(odoo2, "Civil", g)
+    add_cat(odoo2, "Civil", g)
+    plan2 = core.build_plan(odoo2, core.read_workbook(f6_workbook()))
+    civ = next(i for i in plan2.categories if i.line == 6)
+    assert civ.status == core.ERROR and "2 categories" in civ.message, civ
+    print("category codes (F6 sheet): ok")
+
+
 if __name__ == "__main__":
     test_units_by_xmlid()
+    test_category_codes()
     for v in (19, 16):
         run(v)
     print("all tests passed")

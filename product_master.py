@@ -4,7 +4,7 @@ Upload the product master-data workbook to Odoo (16 - 19).
 The workbook has these tabs (found by their column headers, not their names,
 and the header row may sit below a row of explanations):
 
-  Categories     Category Name, Parent Category, Costing Method, Inventory
+  Categories     Category Name, Parent Category, كود البند / كود الأب (codes), Costing Method, Inventory
                  Valuation Method, Income / Expense / Stock Valuation Account,
                  Stock Journal ...
   Products List  Product Name, Description, Internal Reference, Barcode, Product
@@ -47,6 +47,8 @@ SPECS: dict[str, dict[str, list[str]]] = {
     "categories": {
         "name": ["category name", "category", "name of the category"],
         "parent": ["parent category", "parent"],
+        "code": ["كود البند", "category code", "item code", "code"],
+        "parent_code": ["كود الأب", "parent code", "parent category code"],
         "cost_method": ["costing method", "cost method"],
         "valuation": ["inventory valuation method", "inventory valuation", "valuation method", "valuation"],
         "income": ["income account"],
@@ -121,6 +123,10 @@ CATEG_FIELDS = {
     "stock_output": "property_stock_account_output_categ_id",
     "price_diff": "property_account_creditor_price_difference_categ",
 }
+# Category codes (custom fields; created in Odoo on the first write if missing).
+# key -> (technical name, label in Odoo)
+CODE_FIELDS = {"code": ("x_code", "كود البند"), "parent_code": ("x_parent_code", "كود الأب")}
+
 CATEG_LABELS = {"cost_method": "Costing Method", "valuation": "Inventory Valuation", "income": "Income Account",
                 "expense": "Expense Account", "stock_valuation": "Stock Valuation Account",
                 "stock_journal": "Stock Journal", "stock_input": "Stock Input Account",
@@ -452,6 +458,7 @@ class Env:
         self.cf = odoo.fields("product.category")
         self._accounts = self._journals = self._uoms = self._uom_xmlids = None
         self.ar_lang = self._arabic_lang()
+        self.code_fields = self._code_fields()
         # filled while planning
         self.cat_by_path: dict[str, dict] = {}
         self.sheet_cats: dict[str, Item] = {}
@@ -459,6 +466,18 @@ class Env:
         self.val_by_key: dict[tuple, dict] = {}      # (attr lower, val lower) -> value record
         self.sheet_attrs: set[str] = set()
         self.sheet_vals: set[tuple] = set()
+
+    def _code_fields(self) -> dict[str, str | None]:
+        """Odoo field holding each category code: x_code / x_parent_code, or a field with the same label
+        (e.g. made with Studio). None when it doesn't exist yet (it is created on the first write)."""
+        out = {}
+        for key, (fname, label) in CODE_FIELDS.items():
+            if fname in self.cf:
+                out[key] = fname
+            else:
+                out[key] = next((f for f, d in self.cf.items() if f.startswith("x_") and d.get("type") == "char"
+                                 and norm(d.get("string")) == norm(label)), None)
+        return out
 
     def _arabic_lang(self) -> str:
         try:
@@ -549,7 +568,8 @@ class Env:
             c = self.cat_by_path[key]
             return c["id"], c["complete_name"]
         if key in self.sheet_cats and self.sheet_cats[key].status != ERROR:
-            return Ref("categ", (key,)), path_text(raw)
+            it = self.sheet_cats[key]
+            return (it.rec_id or Ref("categ", (path_key(it.label),))), it.label
         leaf = key.split(" / ")[-1]
         odoo_hits = [c for k, c in self.cat_by_path.items() if k.split(" / ")[-1] == leaf]
         sheet_hits = [k for k, it in self.sheet_cats.items() if k.split(" / ")[-1] == leaf
@@ -557,7 +577,8 @@ class Env:
         if len(odoo_hits) + len(sheet_hits) == 1:
             if odoo_hits:
                 return odoo_hits[0]["id"], odoo_hits[0]["complete_name"]
-            return Ref("categ", (sheet_hits[0],)), self.sheet_cats[sheet_hits[0]].label
+            it = self.sheet_cats[sheet_hits[0]]
+            return (it.rec_id or Ref("categ", (path_key(it.label),))), it.label
         if odoo_hits or sheet_hits:
             raise ValueError(f"Category '{raw}' matches several categories; write the full path (All / ...)")
         raise ValueError(f"Category '{raw}' is not in Odoo or the Categories sheet")
@@ -621,6 +642,9 @@ def plan_categories(plan: Plan):
     cats = env.odoo.search_read_all("product.category", [], fields)
     env.cat_by_path = {path_key(c["complete_name"] or c["name"]): c for c in cats}
     if not sheet:
+        return
+    if {"code", "parent_code"} & set(sheet.columns.values()):
+        plan_categories_coded(plan, sheet, cats)
         return
     items = []
     for line, d in sheet.rows:
@@ -692,6 +716,178 @@ def plan_categories(plan: Plan):
                 continue
             diff(it, current, fname, new, shown, label, fdef)
     plan.categories = items
+
+
+def code_vals(env: "Env", it: Item, current: dict | None, code: str, pcode: str):
+    """Queue the category code fields (x_code / x_parent_code)."""
+    for key, value in (("code", code), ("parent_code", pcode)):
+        if not value:
+            continue
+        fname = env.code_fields.get(key) or CODE_FIELDS[key][0]
+        label = CODE_FIELDS[key][1]
+        if not env.code_fields.get(key):
+            it.data["needs_fields"] = True
+        old = text((current or {}).get(fname)) if env.code_fields.get(key) else ""
+        if current is not None and old == value:
+            continue
+        it.vals[fname] = value
+        it.changes.append(f"{label}: {old} → {value}" if old else f"{label}: {value}")
+
+
+def plan_categories_coded(plan: Plan, sheet: "Sheet", cats: list[dict]):
+    """Categories sheet with كود البند / كود الأب columns (e.g. the F6 category sheet).
+
+    The tree comes from the codes: a row's parent is the row whose كود البند is its كود الأب. A row with no
+    name and no code but a Parent Category and كود الأب is a top-level category (Fixed Assets = 1, Goods = 2).
+    Existing categories are matched by code, then by full path, then by name under the same parent
+    ('Hand Tools' finds 'F.A. - Hand Tools'), so nothing is created twice.
+    """
+    env = plan.env
+    cf = env.code_fields
+    if any(cf.values()):
+        extra = [f for f in cf.values() if f]
+        for c, r in zip(cats, env.odoo.search_read_all("product.category", [], ["id"] + extra)):
+            c.update({f: r.get(f) for f in extra})
+    by_code: dict[str, list[dict]] = {}
+    if cf.get("code"):
+        for c in cats:
+            if text(c.get(cf["code"])):
+                by_code.setdefault(text(c[cf["code"]]), []).append(c)
+    by_path: dict[str, list[dict]] = {}
+    for c in cats:
+        by_path.setdefault(path_key(c["complete_name"] or c["name"]), []).append(c)
+    children: dict[int, list[dict]] = {}
+    for c in cats:
+        children.setdefault(m2o_id(c.get("parent_id")) or 0, []).append(c)
+
+    # 1. read the rows
+    rows = []
+    for line, d in sheet.rows:
+        name, parent = text(d.get("name")), path_text(d.get("parent"))
+        code, pcode = text(d.get("code")), text(d.get("parent_code"))
+        if not name and not code and pcode and parent:      # top level: 'Fixed Assets' with كود الأب 1
+            name, code, pcode, parent = parent, pcode, "", ""
+        rows.append({"line": line, "name": name, "parent": parent, "code": code, "pcode": pcode})
+    row_by_code: dict[str, dict] = {}
+    items = []
+    for r in rows:
+        it = Item("Categories", r["line"], r["name"] or "(no name)")
+        r["item"] = it
+        if not r["name"]:
+            it.fail("Category Name is empty")
+        elif r["code"] and r["code"] in row_by_code:
+            it.fail(f"كود البند {r['code']} is also on row {row_by_code[r['code']]['line']}")
+        elif r["code"]:
+            row_by_code[r["code"]] = r
+        items.append(it)
+
+    # 2. depth from the codes (parents before children)
+    def depth(r, seen=()):
+        p = row_by_code.get(r["pcode"])
+        if not p or p is r or r["code"] in seen:
+            return 0
+        return 1 + depth(p, seen + (r["code"],))
+    for r in rows:
+        r["depth"] = depth(r)
+    rows.sort(key=lambda r: (r["depth"], r["line"]))
+
+    # 3. match / plan each row, parents first
+    for r in rows:
+        it: Item = r["item"]
+        if it.status == ERROR:
+            continue
+        name = r["name"]
+        prow = row_by_code.get(r["pcode"]) if r["pcode"] else None
+        parent_target = None              # id, Ref, or None (top level)
+        if prow is not None:
+            pit: Item = prow["item"]
+            if pit.status == ERROR:
+                it.fail(f"Parent row {prow['line']} has an error")
+                continue
+            parent_path = pit.label
+            parent_target = pit.rec_id or Ref("categ", (path_key(pit.label),))
+        elif r["pcode"] and not r["parent"]:
+            it.fail(f"No row has كود البند {r['pcode']} (this row's كود الأب)")
+            continue
+        elif r["parent"]:
+            hits = by_path.get(path_key(r["parent"]), [])
+            if len(hits) == 1:
+                parent_path, parent_target = hits[0]["complete_name"], hits[0]["id"]
+            elif path_key(r["parent"]) in env.sheet_cats:
+                pit = env.sheet_cats[path_key(r["parent"])]
+                parent_path, parent_target = pit.label, pit.rec_id or Ref("categ", (path_key(pit.label),))
+            else:
+                it.fail(f"Parent category '{r['parent']}' is not in Odoo or the sheet"
+                        + (f" ({len(hits)} categories have that name)" if hits else ""))
+                continue
+        else:
+            parent_path = ""
+        # a full path written in the name column: keep the last part
+        if parent_path and " / " in name and path_key(name).startswith(path_key(parent_path) + " / "):
+            name = name.split(" / ")[-1].strip()
+        full = f"{parent_path} / {name}" if parent_path else name
+        it.label = full
+        it.data.update(name=name, parent=parent_path)
+
+        current, how = None, ""
+        if r["code"] and len(by_code.get(r["code"], [])) == 1:
+            current, how = by_code[r["code"]][0], "code"
+        elif r["code"] and len(by_code.get(r["code"], [])) > 1:
+            ids = ", ".join(str(c["id"]) for c in by_code[r["code"]])
+            it.fail(f"كود البند {r['code']} is on several categories in Odoo (ids {ids})")
+            continue
+        else:
+            hits = by_path.get(path_key(full), [])
+            if len(hits) > 1:
+                ids = ", ".join(str(c["id"]) for c in hits)
+                it.fail(f"{len(hits)} categories in Odoo are called '{full}' (ids {ids}). "
+                        "Delete or rename the extra ones, then upload again")
+                continue
+            if hits:
+                current, how = hits[0], "path"
+            elif isinstance(parent_target, int) or parent_target is None:
+                pid = parent_target or 0
+                n = norm(name)
+                close = [c for c in children.get(pid, [])      # 'F.A. - Hand Tools' ~ 'Hand Tools'
+                         if norm(c["name"]) == n or norm(c["name"]).endswith(" - " + n)
+                         or n.endswith(" - " + norm(c["name"]))]
+                if len(close) == 1:
+                    current, how = close[0], "name"
+                elif close:
+                    ids = ", ".join(str(c["id"]) for c in close)
+                    it.fail(f"Several categories in Odoo could be '{full}' "
+                            f"({', '.join(sorted({c['complete_name'] for c in close}))}; ids {ids}). "
+                            "Delete or rename the extra ones, then upload again")
+                    continue
+        key = path_key(full)
+        if key in env.sheet_cats:
+            it.fail(f"Same category as row {env.sheet_cats[key].line}")
+            continue
+        env.sheet_cats[key] = it
+        if current:
+            it.rec_id = current["id"]
+            if how == "name":
+                it.note(f"Matched the existing category '{current['complete_name']}' (name kept)")
+            # keep Odoo's path so sub-categories and products find it
+            if path_key(current["complete_name"]) != key:
+                env.sheet_cats.setdefault(path_key(current["complete_name"]), it)
+            if how == "code" and norm(current["name"]) != norm(name):
+                it.note(f"Matched by code; Odoo name '{current['name']}' kept")
+            want = parent_target if parent_target is not None else False
+            if isinstance(want, Ref) or m2o_id(current.get("parent_id")) != want:
+                old = m2o_name(current.get("parent_id")) or "—"
+                it.vals["parent_id"] = want
+                it.changes.append(f"Parent: {old} → {parent_path or '— (top level)'}")
+            it.label = current["complete_name"] if how != "path" else full
+        else:
+            it.vals["name"] = name
+            if parent_target is not None:
+                it.vals["parent_id"] = parent_target
+            it.changes.append("New category")
+        code_vals(env, it, current, r["code"], r["pcode"])
+        if it.data.get("needs_fields"):
+            it.note("the code fields will be created in Odoo first")
+    plan.categories = [r["item"] for r in rows]
 
 
 def plan_attributes(plan: Plan):
@@ -1343,6 +1539,54 @@ class Missing(Exception):
     pass
 
 
+CODE_VIEWS = [  # (XML ID of the standard view, arch adding the code fields)
+    ("product.product_category_form_view",
+     '<field name="parent_id" position="after"><field name="{code}"/><field name="{parent_code}"/></field>'),
+    ("product.product_category_list_view",
+     '<field name="display_name" position="before"><field name="{code}" optional="show"/></field>'),
+]
+
+
+def ensure_code_fields(odoo, env: "Env") -> tuple[dict[str, str], str]:
+    """Create x_code / x_parent_code on product.category when missing, and show them on the category form
+    and list. Returns ({key: field name}, error text or '')."""
+    fields = {k: v for k, v in env.code_fields.items() if v}
+    missing = [k for k in CODE_FIELDS if k not in fields]
+    if not missing:
+        return fields, ""
+    try:
+        model = odoo.search_read_all("ir.model", [("model", "=", "product.category")], ["id"])
+        if not model:
+            raise ValueError("model product.category not found")
+        for key in missing:
+            fname, label = CODE_FIELDS[key]
+            odoo.call("ir.model.fields", "create", {
+                "model_id": model[0]["id"], "name": fname, "field_description": label,
+                "ttype": "char", "state": "manual", "store": True, "copied": True})
+            fields[key] = fname
+    except Exception as exc:
+        return fields, (f"The code fields could not be created in Odoo ({fault_text(exc)}). "
+                        "Sign in with a user that has Administration rights, or create them in "
+                        "Settings > Technical > Models > product.category")
+    if hasattr(odoo, "_fields"):
+        odoo._fields.pop("product.category", None)
+    env.code_fields.update(fields)
+    if len(fields) == len(CODE_FIELDS):       # show them on screen (a view that fails is just skipped)
+        for xmlid, arch in CODE_VIEWS:
+            module, name = xmlid.split(".")
+            try:
+                ref = odoo.search_read_all("ir.model.data", [("module", "=", module), ("name", "=", name),
+                                                             ("model", "=", "ir.ui.view")], ["res_id"])
+                if ref:
+                    odoo.call("ir.ui.view", "create", {
+                        "name": f"product.category.codes.{name}", "model": "product.category",
+                        "inherit_id": ref[0]["res_id"], "mode": "extension",
+                        "arch_db": arch.format(**fields)})
+            except Exception:
+                pass
+    return fields, ""
+
+
 def apply_plan(odoo, plan: Plan, progress=None) -> None:
     env = plan.env
     ids: dict[Ref, int] = {}
@@ -1373,18 +1617,32 @@ def apply_plan(odoo, plan: Plan, progress=None) -> None:
             it.result = f"Failed: {fault_text(exc)}"
         tick()
 
-    # 1. categories (parents first)
+    # 1. categories (parents first); the code fields are created first when needed
+    code_error = ""
+    if any(it.data.get("needs_fields") for it in plan.categories if it.status in WRITE):
+        made, code_error = ensure_code_fields(odoo, env)
+        rename = {CODE_FIELDS[k][0]: f for k, f in made.items()}
+        for it in plan.categories:
+            it.vals = {rename.get(k, k): v for k, v in it.vals.items()}
+    unwritable = {CODE_FIELDS[k][0] for k in CODE_FIELDS if not env.code_fields.get(k)} if code_error else set()
     for it in plan.categories:
         if it.status not in WRITE:
             continue
 
         def do(it=it):
+            vals = {k: v for k, v in it.vals.items() if k not in unwritable}
+            if unwritable & set(it.vals):
+                it.note(code_error)
+            if it.rec_id and not vals:
+                raise ValueError(code_error)
             if it.rec_id:
-                odoo.call("product.category", "write", [it.rec_id], real_vals(it.vals))
+                odoo.call("product.category", "write", [it.rec_id], real_vals(vals))
                 it.result = "Updated"
             else:
-                it.rec_id = odoo.call("product.category", "create", real_vals(it.vals))
+                it.rec_id = odoo.call("product.category", "create", real_vals(vals))
                 it.result = f"Created (id {it.rec_id})"
+            if unwritable & set(it.vals):
+                it.result += " — codes not saved (see message)"
             ids[Ref("categ", (path_key(it.label),))] = it.rec_id
         run(it, do)
 

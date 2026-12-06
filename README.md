@@ -22,7 +22,7 @@ don't matter.
 
 | Sheet | Goes to Odoo |
 |---|---|
-| Categories | `product.category`: name, parent (`All / Saleable`), costing method, inventory valuation, income / expense / stock valuation / input / output accounts (by account code), stock journal |
+| Categories | `product.category`: name, parent (`All / Saleable`), codes كود البند / كود الأب (`x_code` / `x_parent_code`), costing method, inventory valuation, income / expense / stock valuation / input / output accounts (by account code), stock journal |
 | Products List | `product.template`: name, sales description, internal reference, barcode, type, track inventory, lot/serial tracking, category, sale price, cost, sale unit, purchase unit, can be purchased / sold, purchase control policy, sales invoice policy, attributes |
 | Attributes | `product.attribute` / `product.attribute.value`: name, sequence, Arabic names (if Arabic is installed) |
 | Variants | attribute lines of each template, and each variant's Internal Reference |
@@ -30,6 +30,22 @@ don't matter.
 
 Write order: categories (parents first) → attributes → products → attribute lines and variants →
 cost on every variant.
+
+## Category codes (كود البند / كود الأب)
+
+A Categories sheet with **كود البند** and **كود الأب** columns (like the F6 category sheet) is read by its codes:
+each row's parent is the row whose كود البند equals its كود الأب, so *Parent Category* can hold just the parent's
+name. A row with no name and no code but a Parent Category and كود الأب is a top-level category (*Fixed Assets* 1,
+*Goods* 2, *Service - Items* 9).
+
+- On the first write the app creates two text fields on product categories, `x_code` (كود البند) and
+  `x_parent_code` (كود الأب), and shows them on the category form and list. This needs a user with
+  Administration rights. Fields with those labels made with Studio are used instead.
+- Existing categories are matched by code, then by full path, then by name under the same parent
+  (*Hand Tools* finds *F.A. - Hand Tools*; the Odoo name is kept). A matched category in the wrong place is moved
+  under the parent its codes give.
+- When two categories in Odoo could be the same row, that row is an error (with their ids) instead of a guess:
+  delete or rename the extra ones and upload again.
 
 ## Rules
 
