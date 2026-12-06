@@ -1880,6 +1880,7 @@ def apply_plan(odoo, plan: Plan, progress=None) -> None:
             continue
         missing = [v.data["combo"] for v in g.variants if v.status in WRITE and v.data.get("combo")
                    and v.data["combo"] not in current]
+        rebuild_note = ""
         if missing:
             # neither active nor archived: ask Odoo to build the template's variants again (rewriting its
             # attribute lines with the same values makes Odoo create the combinations that are missing)
@@ -1892,13 +1893,16 @@ def apply_plan(odoo, plan: Plan, progress=None) -> None:
                         odoo.call("product.template", "write", [tmpl], {"attribute_line_ids": [
                             (1, ln["id"], {"value_ids": [(4, i) for i in ln["value_ids"]]}) for ln in lns]})
                         current = read_variants(odoo, [tmpl]).get(tmpl, {})
-            except Exception:
-                pass                    # reported per variant below
+                        rebuild_note = "; asked Odoo to rebuild the variants, it still did not create it"
+                    else:
+                        rebuild_note = "; the product has no attribute lines in Odoo"
+            except Exception as exc:
+                rebuild_note = f"; asking Odoo to rebuild the variants failed: {fault_text(exc)}"
         for v in g.variants:
             if v.status not in WRITE:
                 continue
 
-            def do_variant(v=v, current=current):
+            def do_variant(v=v, current=current, rebuild_note=rebuild_note):
                 combo = v.data.get("combo")
                 rec = current.get(combo) if combo else (next(iter(current.values())) if len(current) == 1 else None)
                 if not rec and combo:
@@ -1908,7 +1912,8 @@ def apply_plan(odoo, plan: Plan, progress=None) -> None:
                         odoo.call("product.product", "write", [rec["id"]], {"active": True})
                         current[combo] = rec
                 if not rec:
-                    raise Missing("Odoo did not create this combination (is the attribute set to create variants?)")
+                    raise Missing("Odoo did not create this combination (is the attribute set to create variants, "
+                                  "or is the combination excluded on the product?)" + rebuild_note)
                 v.rec_id = rec["id"]
                 if v.data.get("write_ref"):
                     odoo.call("product.product", "write", [rec["id"]], {"default_code": v.data["ref"]})
