@@ -1111,6 +1111,11 @@ def plan_products(plan: Plan):
         if ref and ref in env.pp_by_ref:
             tmpl_ids = {m2o_id(p["product_tmpl_id"]) for p in env.pp_by_ref[ref]}
             how = "Internal Reference"
+            by_name = set(env.pt_by_name.get(name.lower(), []))
+            if by_name and not (tmpl_ids & by_name):
+                # the code is on another product today (codes being renumbered): the product with
+                # exactly this name is the one meant, never rename the other one
+                tmpl_ids, how = by_name, "name"
         elif barcode and barcode in env.pp_by_barcode:
             tmpl_ids = {m2o_id(p["product_tmpl_id"]) for p in env.pp_by_barcode[barcode]}
             how = "Barcode"
@@ -1214,7 +1219,7 @@ def product_values(plan: Plan, it: Item, d: dict, cur: dict | None, storable: bo
         if ref:
             other = [p for p in env.pp_by_ref.get(ref, []) if m2o_id(p["product_tmpl_id"]) != it.rec_id]
             if other:
-                errors.append(f"Internal Reference {ref} is already used by another product in Odoo")
+                it.data["ref_others"] = other      # checked once the variants' new codes are known
 
     # Product type + Track Inventory
     ptype, track = norm(get("type")), get("track", yes_no, "Track Inventory")
@@ -1562,8 +1567,7 @@ def plan_variants(plan: Plan):
                 others = [p for p in env.pp_by_ref.get(ref, [])
                           if not (isinstance(g.tmpl, int) and m2o_id(p["product_tmpl_id"]) == g.tmpl)]
                 if others:
-                    v.fail(f"Internal Reference {ref} is already used by another product in Odoo")
-                    continue
+                    v.data["ref_others"] = others      # fine only if those products get another code now
             if not combo:
                 p = prod_by_name.get(g.key)
                 pref = p.data.get("ref") if p is not None else ""
@@ -1592,6 +1596,34 @@ def plan_variants(plan: Plan):
                 v.data["write_ref"] = True
                 v.data["extra_write"] = True
                 v.changes.append(f"Internal Reference: {(cur or {}).get('default_code') or '—'} → {ref}")
+
+    # A code still on another product is fine when that product gets a different code in this upload
+    # (codes moving along, e.g. 06 -> 07 -> 08); otherwise the upload would leave two products with it.
+    renamed = {v.rec_id for g in groups.values() for v in g.variants
+               if v.status not in (ERROR, SKIP) and v.rec_id and v.data.get("write_ref")}
+    moved_tmpls = {it.rec_id for it in plan.products if it.status not in (ERROR, SKIP) and it.rec_id
+                   and "default_code" in it.vals}
+    renamed |= {p["id"] for ps in env.pp_by_ref.values() for p in ps if m2o_id(p["product_tmpl_id"]) in moved_tmpls}
+    for it in plan.products:
+        others = it.data.pop("ref_others", None)
+        if not others or it.status in (ERROR, SKIP):
+            continue
+        if all(p["id"] in renamed for p in others):
+            it.note(f"Code taken over from {', '.join(m2o_name(p['product_tmpl_id']) for p in others)}, "
+                    "which gets its new code in this upload")
+        else:
+            it.fail(f"Internal Reference {it.data['ref']} is already used by another product in Odoo")
+    for g in groups.values():
+        for v in g.variants:
+            others = v.data.pop("ref_others", None)
+            if not others or v.status in (ERROR, SKIP):
+                continue
+            if all(p["id"] in renamed for p in others):
+                v.note(f"Code taken over from {', '.join(m2o_name(p['product_tmpl_id']) for p in others)}, "
+                       "which gets its new code in this upload")
+            else:
+                v.fail(f"Internal Reference {v.data['ref']} is already used by another product in Odoo")
+                v.changes.clear()
     plan.groups = {k: g for k, g in groups.items()}
 
 

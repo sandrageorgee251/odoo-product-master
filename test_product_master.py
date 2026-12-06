@@ -551,9 +551,37 @@ def test_category_codes():
     print("category codes and extra F6 columns: ok")
 
 
+
+
+def test_codes_moving():
+    """Codes renumbered: 'New' takes the code 'Old' has today while 'Old' gets the next one.
+    The product with the exact name is updated (never 'Old' renamed), and nothing is reported as a duplicate."""
+    odoo = FakeOdoo(19)
+    w = Workbook(); ws = w.active; ws.title = "Products List"
+    ws.append(["Product Name", "Internal Reference", "Product Type", "Sale Unit of Measure"])
+    ws.append(["Old item", "C-1", "Goods", "Units"]); ws.append(["New item", None, "Goods", "Units"])
+    b = io.BytesIO(); w.save(b)
+    core.apply_plan(odoo, core.build_plan(odoo, core.read_workbook(b.getvalue())))
+    w = Workbook(); ws = w.active; ws.title = "Products List"
+    ws.append(["Product Name", "Internal Reference", "Product Type", "Sale Unit of Measure"])
+    ws.append(["New item", "C-1", "Goods", "Units"]); ws.append(["Old item", "C-2", "Goods", "Units"])
+    b = io.BytesIO(); w.save(b)
+    plan = core.build_plan(odoo, core.read_workbook(b.getvalue()))
+    assert [i.status for i in plan.products] == [core.UPDATE, core.UPDATE], [(i.label, i.message) for i in plan.products]
+    assert all("Name" not in " ".join(i.changes) for i in plan.products), [i.changes for i in plan.products]
+    core.apply_plan(odoo, plan)
+    names = {t["id"]: t["name"] for t in odoo.db["product.template"]}
+    codes = {names[p["product_tmpl_id"][0]]: p["default_code"] for p in odoo.db["product.product"] if p["active"]}
+    assert codes["New item"] == "C-1" and codes["Old item"] == "C-2", codes
+    assert core.vkey("10 mm") == core.vkey("10MM") and core.vkey("3'' * 1''") == core.vkey('3" *1"')
+    assert core.vkey("10 mm") != core.vkey("100 mm")
+    print("codes moving between products: ok")
+
+
 if __name__ == "__main__":
     test_units_by_xmlid()
     test_category_codes()
+    test_codes_moving()
     for v in (19, 16):
         run(v)
     print("all tests passed")
