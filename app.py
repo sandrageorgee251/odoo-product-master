@@ -148,18 +148,23 @@ def main_screen():
                                "combinations you didn't list are archived (they can be restored later).")
     arabic = c2.checkbox("Also save the Arabic attribute / value names", value=True,
                          help="Only works when Arabic is installed in Odoo (Settings > Languages).")
+    replace = st.checkbox("Replace the attributes of existing products with the file's", value=False,
+                          help="For products already in Odoo: attribute lines that are not in the file are removed "
+                               "and the values become exactly the file's. Odoo then archives the old variants and "
+                               "creates the file's. Leave off to only add what is missing.")
     if not up:
         st.session_state.pop("plan", None)
         with st.expander("What the workbook should contain"):
             st.markdown(HELP)
         return
 
-    key = (up.file_id, archive, arabic)
+    key = (up.file_id, archive, arabic, replace)
     if st.session_state.get("plan_key") != key:
         with st.spinner("Checking every row against Odoo (nothing is written yet) ..."):
             try:
                 book = core.read_workbook(up.getvalue())
-                st.session_state.plan = core.build_plan(odoo, book, archive_unlisted=archive, arabic=arabic)
+                st.session_state.plan = core.build_plan(odoo, book, archive_unlisted=archive, arabic=arabic,
+                                                         replace_attributes=replace)
                 st.session_state.plan_key = key
             except Exception as exc:
                 st.session_state.pop("plan", None)
