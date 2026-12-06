@@ -234,7 +234,7 @@ headers don't matter).
 
 | Sheet | Columns |
 |---|---|
-| **Categories** | Category Name, Parent Category (`All / Saleable`, with spaces around `/`), كود البند and كود الأب (optional codes), Costing Method, Inventory Valuation Method, Income / Expense / Stock Valuation / Stock Input / Stock Output Account (account code), Stock Journal |
+| **Categories** | Category Name, Parent Category (`All / Saleable`, with spaces around `/`), كود البند and كود الأب (optional codes), Control Code, CSI Division, CSI Division Title, Description, Consolidated Work Description, Arabic Description, Discipline / Trade Group, M, S.C., L., Previous Arabic (optional), Costing Method, Inventory Valuation Method, Income / Expense / Stock Valuation / Stock Input / Stock Output Account (account code), Stock Journal |
 | **Products List** | Product Name, Product Description, Internal Reference, Product Barcode, Product Type (Goods / Service / Combo / Storable), Product Attributes, Attributes Values, Track Inventory, Is this item tracked? (No / By Lots / By Unique Serial Number), Product Category, Sale Price, Cost, Sale Unit of Measure, Purchase Unit of Measure, Can this item be purchased / sold (Yes/No), Purchase Control Policy, Sales Invoice Policy |
 | **Attributes** | Odoo Attribute, Odoo Value, Sequence, Attribute (Arabic), Value (Arabic) |
 | **Variants** | Template Ref, Product Template (name on Products List), Variant Internal Reference, Attribute 1 / Value 1 … (or Variant Values as `Size: M, Color: Red`), Unit of Measure, Import Status |
@@ -242,9 +242,13 @@ headers don't matter).
 
 **Category codes:** with **كود البند** (the category's code) and **كود الأب** (its parent's code), the tree is
 built from the codes, so Parent Category may hold just the parent's name. A row with no name and no code but a
-Parent Category and كود الأب is a top-level category (e.g. *Fixed Assets*, 1). The codes are saved in two
-fields, *x_code* and *x_parent_code*, which are created on the category form the first time (this needs
-Administration rights). Existing categories are matched by code, then full path, then name under the same parent.
+Parent Category and كود الأب is a top-level category (e.g. *Fixed Assets*, 1).
+
+**Extra category columns** (the codes, Control Code, CSI Division / Title, Description, Consolidated Work
+Description, Arabic Description, Discipline / Trade Group, M, S.C., L., Previous Arabic) are each saved in their own
+field on the category (*Category Code*, *Parent Code*, *Control Code* ...). Missing fields are created and added to
+the category form the first time you write (this needs Administration rights). M / S.C. / L. are tick boxes
+(a √ in the cell ticks them). Existing categories are matched by code, then full path, then name under the same parent.
 
 **Matching:** categories by full path (or code); products by Internal Reference, then Barcode, then exact name;
 attributes and values by name; variants by their attribute values. Rows whose *Import Status* says

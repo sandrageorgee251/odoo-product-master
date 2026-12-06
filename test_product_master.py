@@ -237,8 +237,9 @@ class FakeOdoo:
             if model == "product.template":
                 return self._create_template(vals)
             if model == "ir.model.fields":
-                assert vals["name"].startswith("x_") and vals["ttype"] == "char"
-                self.custom_fields[vals["name"]] = {"type": "char", "string": vals["field_description"]}
+                assert vals["name"].startswith("x_") and vals["ttype"] in ("char", "boolean")
+                self.custom_fields[vals["name"]] = {"type": vals["ttype"], "string": vals["field_description"]}
+                vals = dict(vals, model="product.category")
             rec = {"id": self._id(), **self._norm(model, vals)}
             if model == "product.category":
                 parent = rec.get("parent_id")
@@ -256,6 +257,8 @@ class FakeOdoo:
             for r in self.db[model]:
                 if r["id"] not in ids:
                     continue
+                if model == "ir.model.fields" and "field_description" in vals:
+                    self.custom_fields[r["name"]]["string"] = vals["field_description"]
                 if model == "product.template":
                     vals = dict(vals)
                     lines = vals.pop("attribute_line_ids", None)
@@ -431,7 +434,8 @@ def f6_workbook() -> bytes:
     wb = Workbook()
     ws = wb.active
     ws.title = "Prouduct Gategory-PG-Cood-F6"
-    ws.append(["كود الأب", "كود البند", "Control Code", "Parent Category", "Category Name", "Product Category"])
+    ws.append(["كود الأب", "كود البند", "Control Code", "Parent Category", "Category Name", "Product Category",
+               "Description", "Arabic Description / الوصف بالعربي", "M", "S.C.", "CSI Division Title"])
     rows = [
         (1, None, None, "Fixed Assets", None, "Fixed Assets"),
         (1, 101, None, "Fixed Assets", "Hand Tools", "F.A. / Hand Tools"),
@@ -439,7 +443,8 @@ def f6_workbook() -> bytes:
         (2, None, None, "Goods", None, "Goods"),
         (2, 22, None, "Goods", "Civil", "Goods / Civil"),
         (22, 2203, None, "Civil", "Concrete", "Goods / Civil / Concrete"),
-        (2203, 220301, "03-01", "Concrete", "Concrete Reinforcement RC", "Goods / Civil / Concrete / Concrete Reinforcement RC"),
+        (2203, 220301, "03-01", "Concrete", "Concrete Reinforcement RC", "Goods / Civil / Concrete / Concrete Reinforcement RC",
+         "Concrete Reinforcement RC", "أعمال الخرسانة المسلحة", "√", "√", "Concrete"),
         (22, 2299, None, "Civil", "Civil - Direct Cost", "Goods / Civil / Direct Cost"),
         (2, 24, None, "Goods", "Mechanical", "Goods / Mechanical"),
         (24, 2423, None, "Mechanical", "HVAC", "Mechanical / HVAC"),
@@ -490,8 +495,13 @@ def test_category_codes():
     core.apply_plan(odoo, plan)
     failed = [(i.label, i.result) for i in plan.all_items() if i.result.startswith("Failed")]
     assert not failed, failed
-    assert set(odoo.custom_fields) == {"x_code", "x_parent_code"}
+    assert set(odoo.custom_fields) == {"x_code", "x_parent_code", "x_control_code", "x_description",
+                                       "x_arabic_description", "x_m", "x_sc", "x_csi_division_title"}, odoo.custom_fields
+    assert odoo.custom_fields["x_code"]["string"] == "Category Code"
+    assert odoo.custom_fields["x_m"]["type"] == "boolean"
     assert odoo.db["ir.ui.view"] and odoo.db["ir.ui.view"][0]["inherit_id"] == 500
+    rc = next(c for c in odoo.db["product.category"] if c["name"] == "Concrete Reinforcement RC")
+    assert rc["x_arabic_description"] == "أعمال الخرسانة المسلحة" and rc["x_m"] is True and rc["x_control_code"] == "03-01"
     rec = {c["id"]: c for c in odoo.db["product.category"]}
     assert rec[tools]["x_code"] == "101" and rec[tools]["x_parent_code"] == "1" and rec[tools]["name"] == "F.A. - Hand Tools"
     mech = next(c for c in odoo.db["product.category"] if c["name"] == "Mechanical")
@@ -527,7 +537,18 @@ def test_category_codes():
     plan2 = core.build_plan(odoo2, core.read_workbook(f6_workbook()))
     civ = next(i for i in plan2.categories if i.line == 6)
     assert civ.status == core.ERROR and "2 categories" in civ.message, civ
-    print("category codes (F6 sheet): ok")
+    # fields made earlier with the Arabic labels are reused and get the English label
+    odoo3 = FakeOdoo(19)
+    odoo3.custom_fields = {"x_code": {"type": "char", "string": "كود البند"},
+                           "x_parent_code": {"type": "char", "string": "كود الأب"}}
+    odoo3.db["ir.model.fields"] = [{"id": 1, "name": "x_code", "model": "product.category"},
+                                   {"id": 2, "name": "x_parent_code", "model": "product.category"}]
+    plan3 = core.build_plan(odoo3, core.read_workbook(f6_workbook()))
+    core.apply_plan(odoo3, plan3)
+    assert odoo3.custom_fields["x_code"]["string"] == "Category Code"
+    assert odoo3.custom_fields["x_parent_code"]["string"] == "Parent Code"
+    assert len([f for f in odoo3.db["ir.model.fields"] if f["name"] == "x_code"]) == 1
+    print("category codes and extra F6 columns: ok")
 
 
 if __name__ == "__main__":

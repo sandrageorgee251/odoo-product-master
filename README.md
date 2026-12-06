@@ -22,7 +22,7 @@ don't matter.
 
 | Sheet | Goes to Odoo |
 |---|---|
-| Categories | `product.category`: name, parent (`All / Saleable`), codes كود البند / كود الأب (`x_code` / `x_parent_code`), costing method, inventory valuation, income / expense / stock valuation / input / output accounts (by account code), stock journal |
+| Categories | `product.category`: name, parent (`All / Saleable`), codes كود البند / كود الأب and the other F6 columns (custom `x_` fields, see below), costing method, inventory valuation, income / expense / stock valuation / input / output accounts (by account code), stock journal |
 | Products List | `product.template`: name, sales description, internal reference, barcode, type, track inventory, lot/serial tracking, category, sale price, cost, sale unit, purchase unit, can be purchased / sold, purchase control policy, sales invoice policy, attributes |
 | Attributes | `product.attribute` / `product.attribute.value`: name, sequence, Arabic names (if Arabic is installed) |
 | Variants | attribute lines of each template, and each variant's Internal Reference |
@@ -38,9 +38,26 @@ each row's parent is the row whose كود البند equals its كود الأب,
 name. A row with no name and no code but a Parent Category and كود الأب is a top-level category (*Fixed Assets* 1,
 *Goods* 2, *Service - Items* 9).
 
-- On the first write the app creates two text fields on product categories, `x_code` (كود البند) and
-  `x_parent_code` (كود الأب), and shows them on the category form and list. This needs a user with
-  Administration rights. Fields with those labels made with Studio are used instead.
+- Each extra column is saved in its own field on product categories, created on the first write and added to
+  the category form (the code also to the list). This needs a user with Administration rights. Fields with the
+  same label made with Studio are used instead, and fields this app made earlier with Arabic labels get the
+  English one.
+
+  | Column | Field | Label in Odoo |
+  |---|---|---|
+  | كود البند | `x_code` | Category Code |
+  | كود الأب | `x_parent_code` | Parent Code |
+  | Control Code | `x_control_code` | Control Code |
+  | CSI Division | `x_csi_division` | CSI Division |
+  | CSI Division Title | `x_csi_division_title` | CSI Division Title |
+  | Description | `x_description` | Description |
+  | Consolidated Work Description - FINAL | `x_work_description` | Consolidated Work Description |
+  | Arabic Description / الوصف بالعربي | `x_arabic_description` | Arabic Description |
+  | Discipline / Trade Group | `x_discipline` | Discipline / Trade Group |
+  | M, S.C., L. | `x_m`, `x_sc`, `x_l` | M, S.C., L. (tick boxes; √ = ticked) |
+  | Previous Arabic (before review) | `x_previous_arabic` | Previous Arabic (before review) |
+
+  *Product Category* (the full path) isn't stored: the path comes from the codes.
 - Existing categories are matched by code, then by full path, then by name under the same parent
   (*Hand Tools* finds *F.A. - Hand Tools*; the Odoo name is kept). A matched category in the wrong place is moved
   under the parent its codes give.

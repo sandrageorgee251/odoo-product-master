@@ -49,6 +49,18 @@ SPECS: dict[str, dict[str, list[str]]] = {
         "parent": ["parent category", "parent"],
         "code": ["كود البند", "category code", "item code", "code"],
         "parent_code": ["كود الأب", "parent code", "parent category code"],
+        "control_code": ["control code"],
+        "csi_division": ["csi division"],
+        "csi_title": ["csi division title"],
+        "description": ["description", "category description"],
+        "work_description": ["consolidated work description - final", "consolidated work description",
+                             "work description"],
+        "arabic": ["arabic description / الوصف بالعربي", "arabic description", "الوصف بالعربي", "arabic name"],
+        "discipline": ["discipline / trade group", "discipline", "trade group"],
+        "m": ["m"],
+        "sc": ["s.c.", "sc"],
+        "l": ["l.", "l"],
+        "previous_arabic": ["previous arabic (before review)", "previous arabic"],
         "cost_method": ["costing method", "cost method"],
         "valuation": ["inventory valuation method", "inventory valuation", "valuation method", "valuation"],
         "income": ["income account"],
@@ -123,9 +135,24 @@ CATEG_FIELDS = {
     "stock_output": "property_stock_account_output_categ_id",
     "price_diff": "property_account_creditor_price_difference_categ",
 }
-# Category codes (custom fields; created in Odoo on the first write if missing).
-# key -> (technical name, label in Odoo)
-CODE_FIELDS = {"code": ("x_code", "كود البند"), "parent_code": ("x_parent_code", "كود الأب")}
+# Extra category columns, each saved in its own custom field on product.category (created in Odoo on the
+# first write if missing). key -> (technical name, label in Odoo, type, other labels it may already have)
+CUSTOM_FIELDS = {
+    "code": ("x_code", "Category Code", "char", ["كود البند"]),
+    "parent_code": ("x_parent_code", "Parent Code", "char", ["كود الأب"]),
+    "control_code": ("x_control_code", "Control Code", "char", []),
+    "csi_division": ("x_csi_division", "CSI Division", "char", []),
+    "csi_title": ("x_csi_division_title", "CSI Division Title", "char", []),
+    "description": ("x_description", "Description", "char", []),
+    "work_description": ("x_work_description", "Consolidated Work Description", "char", []),
+    "arabic": ("x_arabic_description", "Arabic Description", "char", ["الوصف بالعربي"]),
+    "discipline": ("x_discipline", "Discipline / Trade Group", "char", []),
+    "m": ("x_m", "M", "boolean", []),
+    "sc": ("x_sc", "S.C.", "boolean", []),
+    "l": ("x_l", "L.", "boolean", []),
+    "previous_arabic": ("x_previous_arabic", "Previous Arabic (before review)", "char", []),
+}
+TICKS = {"√", "✓", "✔", "x", "yes", "y", "true", "1"}
 
 CATEG_LABELS = {"cost_method": "Costing Method", "valuation": "Inventory Valuation", "income": "Income Account",
                 "expense": "Expense Account", "stock_valuation": "Stock Valuation Account",
@@ -333,6 +360,8 @@ def read_workbook(data: bytes) -> Book:
         for r, cells in enumerate(grid[:20]):
             for kind in SPECS:
                 cols = match_columns(cells, kind)
+                if kind == "categories" and not {"name", "code", "parent"} & set(cols.values()):
+                    continue          # e.g. a list of codes and descriptions without categories
                 if len(cols) >= MIN_MATCH[kind] and (best is None or len(cols) > best[0]):
                     best = (len(cols), kind, r, cols)
         if not best:
@@ -458,7 +487,7 @@ class Env:
         self.cf = odoo.fields("product.category")
         self._accounts = self._journals = self._uoms = self._uom_xmlids = None
         self.ar_lang = self._arabic_lang()
-        self.code_fields = self._code_fields()
+        self.custom_fields = self._custom_fields()
         # filled while planning
         self.cat_by_path: dict[str, dict] = {}
         self.sheet_cats: dict[str, Item] = {}
@@ -467,16 +496,17 @@ class Env:
         self.sheet_attrs: set[str] = set()
         self.sheet_vals: set[tuple] = set()
 
-    def _code_fields(self) -> dict[str, str | None]:
-        """Odoo field holding each category code: x_code / x_parent_code, or a field with the same label
+    def _custom_fields(self) -> dict[str, str | None]:
+        """Odoo field for each extra category column: x_code ..., or a field with the same label and type
         (e.g. made with Studio). None when it doesn't exist yet (it is created on the first write)."""
         out = {}
-        for key, (fname, label) in CODE_FIELDS.items():
+        for key, (fname, label, ttype, other) in CUSTOM_FIELDS.items():
             if fname in self.cf:
                 out[key] = fname
             else:
-                out[key] = next((f for f, d in self.cf.items() if f.startswith("x_") and d.get("type") == "char"
-                                 and norm(d.get("string")) == norm(label)), None)
+                labels = {norm(label)} | {norm(o) for o in other}
+                out[key] = next((f for f, d in self.cf.items() if f.startswith("x_") and d.get("type") == ttype
+                                 and norm(d.get("string")) in labels), None)
         return out
 
     def _arabic_lang(self) -> str:
@@ -638,7 +668,8 @@ def build_plan(odoo, book: Book, archive_unlisted: bool = True, arabic: bool = T
 
 def plan_categories(plan: Plan):
     env, sheet = plan.env, plan.book.sheets.get("categories")
-    fields = ["id", "name", "complete_name", "parent_id"] + [f for f in CATEG_FIELDS.values() if f in env.cf]
+    fields = ["id", "name", "complete_name", "parent_id"] + [f for f in CATEG_FIELDS.values() if f in env.cf] \
+        + [f for f in env.custom_fields.values() if f]
     cats = env.odoo.search_read_all("product.category", [], fields)
     env.cat_by_path = {path_key(c["complete_name"] or c["name"]): c for c in cats}
     if not sheet:
@@ -715,23 +746,42 @@ def plan_categories(plan: Plan):
                 it.note(f"⚠ {label} not set: {exc}")
                 continue
             diff(it, current, fname, new, shown, label, fdef)
+        custom_vals(env, it, current, raw)
+        new_fields_note(it)
     plan.categories = items
 
 
-def code_vals(env: "Env", it: Item, current: dict | None, code: str, pcode: str):
-    """Queue the category code fields (x_code / x_parent_code)."""
-    for key, value in (("code", code), ("parent_code", pcode)):
-        if not value:
+def new_fields_note(it: Item):
+    keys = it.data.get("needs_fields")
+    if keys:
+        it.note("new field(s) will be created in Odoo first: "
+                + ", ".join(CUSTOM_FIELDS[k][1] for k in CUSTOM_FIELDS if k in keys))
+
+
+def custom_vals(env: "Env", it: Item, current: dict | None, values: dict):
+    """Queue the extra category columns (codes, descriptions, M / S.C. / L. ...) into their custom fields.
+    Empty cells are left alone."""
+    for key, raw in values.items():
+        if key not in CUSTOM_FIELDS or not text(raw):
             continue
-        fname = env.code_fields.get(key) or CODE_FIELDS[key][0]
-        label = CODE_FIELDS[key][1]
-        if not env.code_fields.get(key):
-            it.data["needs_fields"] = True
-        old = text((current or {}).get(fname)) if env.code_fields.get(key) else ""
-        if current is not None and old == value:
+        fname, label, ttype, _ = CUSTOM_FIELDS[key]
+        fname = env.custom_fields.get(key) or fname
+        exists = bool(env.custom_fields.get(key))
+        if not exists:
+            it.data.setdefault("needs_fields", set()).add(key)
+        if ttype == "boolean":
+            value = text(raw).lower() in TICKS
+            old = bool((current or {}).get(fname)) if exists else None
+            shown, old_txt = ("Yes" if value else "No"), ("Yes" if old else "No")
+        else:
+            value = text(raw)
+            old = text((current or {}).get(fname)) if exists else None
+            shown, old_txt = value, old
+        if current is not None and exists and old == value:
             continue
         it.vals[fname] = value
-        it.changes.append(f"{label}: {old} → {value}" if old else f"{label}: {value}")
+        it.changes.append(f"{label}: {old_txt} → {shown}" if old_txt and current is not None and exists
+                          else f"{label}: {shown}")
 
 
 def plan_categories_coded(plan: Plan, sheet: "Sheet", cats: list[dict]):
@@ -743,11 +793,7 @@ def plan_categories_coded(plan: Plan, sheet: "Sheet", cats: list[dict]):
     ('Hand Tools' finds 'F.A. - Hand Tools'), so nothing is created twice.
     """
     env = plan.env
-    cf = env.code_fields
-    if any(cf.values()):
-        extra = [f for f in cf.values() if f]
-        for c, r in zip(cats, env.odoo.search_read_all("product.category", [], ["id"] + extra)):
-            c.update({f: r.get(f) for f in extra})
+    cf = env.custom_fields
     by_code: dict[str, list[dict]] = {}
     if cf.get("code"):
         for c in cats:
@@ -767,7 +813,7 @@ def plan_categories_coded(plan: Plan, sheet: "Sheet", cats: list[dict]):
         code, pcode = text(d.get("code")), text(d.get("parent_code"))
         if not name and not code and pcode and parent:      # top level: 'Fixed Assets' with كود الأب 1
             name, code, pcode, parent = parent, pcode, "", ""
-        rows.append({"line": line, "name": name, "parent": parent, "code": code, "pcode": pcode})
+        rows.append({"line": line, "name": name, "parent": parent, "code": code, "pcode": pcode, "raw": d})
     row_by_code: dict[str, dict] = {}
     items = []
     for r in rows:
@@ -884,9 +930,8 @@ def plan_categories_coded(plan: Plan, sheet: "Sheet", cats: list[dict]):
             if parent_target is not None:
                 it.vals["parent_id"] = parent_target
             it.changes.append("New category")
-        code_vals(env, it, current, r["code"], r["pcode"])
-        if it.data.get("needs_fields"):
-            it.note("the code fields will be created in Odoo first")
+        custom_vals(env, it, current, {**r["raw"], "code": r["code"], "parent_code": r["pcode"]})
+        new_fields_note(it)
     plan.categories = [r["item"] for r in rows]
 
 
@@ -1539,52 +1584,73 @@ class Missing(Exception):
     pass
 
 
-CODE_VIEWS = [  # (XML ID of the standard view, arch adding the code fields)
-    ("product.product_category_form_view",
-     '<field name="parent_id" position="after"><field name="{code}"/><field name="{parent_code}"/></field>'),
-    ("product.product_category_list_view",
-     '<field name="display_name" position="before"><field name="{code}" optional="show"/></field>'),
-]
+CATEGORY_FORM = "product.product_category_form_view"
+CATEGORY_LIST = "product.product_category_list_view"
 
 
-def ensure_code_fields(odoo, env: "Env") -> tuple[dict[str, str], str]:
-    """Create x_code / x_parent_code on product.category when missing, and show them on the category form
-    and list. Returns ({key: field name}, error text or '')."""
-    fields = {k: v for k, v in env.code_fields.items() if v}
-    missing = [k for k in CODE_FIELDS if k not in fields]
-    if not missing:
-        return fields, ""
+def _view_id(odoo, xmlid: str):
+    module, name = xmlid.split(".")
+    ref = odoo.search_read_all("ir.model.data", [("module", "=", module), ("name", "=", name),
+                                                 ("model", "=", "ir.ui.view")], ["res_id"])
+    return ref[0]["res_id"] if ref else None
+
+
+def ensure_custom_fields(odoo, env: "Env", needed: set[str]) -> str:
+    """Create the missing custom category fields in `needed` (x_code, x_description ...), show the new ones on
+    the category form (and the code in the list), and give fields this app made earlier their English label.
+    Returns an error text ('' when everything worked)."""
+    error = ""
+    made = []
+    missing = [k for k in CUSTOM_FIELDS if k in needed and not env.custom_fields.get(k)]
     try:
+        if not missing:
+            raise StopIteration
         model = odoo.search_read_all("ir.model", [("model", "=", "product.category")], ["id"])
         if not model:
             raise ValueError("model product.category not found")
-        for key in missing:
-            fname, label = CODE_FIELDS[key]
+        for key in CUSTOM_FIELDS:
+            if key not in needed or env.custom_fields.get(key):
+                continue
+            fname, label, ttype, _ = CUSTOM_FIELDS[key]
             odoo.call("ir.model.fields", "create", {
                 "model_id": model[0]["id"], "name": fname, "field_description": label,
-                "ttype": "char", "state": "manual", "store": True, "copied": True})
-            fields[key] = fname
+                "ttype": ttype, "state": "manual", "store": True, "copied": True})
+            env.custom_fields[key] = fname
+            made.append(fname)
+    except StopIteration:
+        pass
     except Exception as exc:
-        return fields, (f"The code fields could not be created in Odoo ({fault_text(exc)}). "
-                        "Sign in with a user that has Administration rights, or create them in "
-                        "Settings > Technical > Models > product.category")
-    if hasattr(odoo, "_fields"):
-        odoo._fields.pop("product.category", None)
-    env.code_fields.update(fields)
-    if len(fields) == len(CODE_FIELDS):       # show them on screen (a view that fails is just skipped)
-        for xmlid, arch in CODE_VIEWS:
-            module, name = xmlid.split(".")
+        error = (f"Some new fields could not be created in Odoo ({fault_text(exc)}). Sign in with a user that "
+                 "has Administration rights, or create them in Settings > Technical > Models > product.category")
+    # labels: fields this app made with an Arabic label get the English one
+    for key, (fname, label, _, _) in CUSTOM_FIELDS.items():
+        cur = env.cf.get(fname)
+        if env.custom_fields.get(key) == fname and cur and norm(cur.get("string")) != norm(label):
             try:
-                ref = odoo.search_read_all("ir.model.data", [("module", "=", module), ("name", "=", name),
-                                                             ("model", "=", "ir.ui.view")], ["res_id"])
-                if ref:
-                    odoo.call("ir.ui.view", "create", {
-                        "name": f"product.category.codes.{name}", "model": "product.category",
-                        "inherit_id": ref[0]["res_id"], "mode": "extension",
-                        "arch_db": arch.format(**fields)})
+                ids = odoo.search_read_all("ir.model.fields", [("model", "=", "product.category"),
+                                                               ("name", "=", fname)], ["id"])
+                if ids:
+                    odoo.call("ir.model.fields", "write", [ids[0]["id"]], {"field_description": label})
             except Exception:
                 pass
-    return fields, ""
+    if hasattr(odoo, "_fields"):
+        odoo._fields.pop("product.category", None)
+    if made:        # show the new fields (a view that fails is just skipped; the data is still saved)
+        views = [(CATEGORY_FORM, "form", '<field name="parent_id" position="after">'
+                  + "".join(f'<field name="{f}"/>' for f in made) + "</field>")]
+        if CUSTOM_FIELDS["code"][0] in made:
+            views.append((CATEGORY_LIST, "list", '<field name="display_name" position="before">'
+                          f'<field name="{CUSTOM_FIELDS["code"][0]}" optional="show"/></field>'))
+        for xmlid, kind, arch in views:
+            try:
+                vid = _view_id(odoo, xmlid)
+                if vid:
+                    odoo.call("ir.ui.view", "create", {
+                        "name": f"product.category.{kind}.extra.{made[0]}", "model": "product.category",
+                        "inherit_id": vid, "mode": "extension", "arch_db": arch})
+            except Exception:
+                pass
+    return error
 
 
 def apply_plan(odoo, plan: Plan, progress=None) -> None:
@@ -1619,12 +1685,11 @@ def apply_plan(odoo, plan: Plan, progress=None) -> None:
 
     # 1. categories (parents first); the code fields are created first when needed
     code_error = ""
-    if any(it.data.get("needs_fields") for it in plan.categories if it.status in WRITE):
-        made, code_error = ensure_code_fields(odoo, env)
-        rename = {CODE_FIELDS[k][0]: f for k, f in made.items()}
-        for it in plan.categories:
-            it.vals = {rename.get(k, k): v for k, v in it.vals.items()}
-    unwritable = {CODE_FIELDS[k][0] for k in CODE_FIELDS if not env.code_fields.get(k)} if code_error else set()
+    if any(it.status in WRITE for it in plan.categories):
+        needed = set().union(*[it.data.get("needs_fields") or set() for it in plan.categories
+                               if it.status in WRITE])
+        code_error = ensure_custom_fields(odoo, env, needed)
+    unwritable = {CUSTOM_FIELDS[k][0] for k in CUSTOM_FIELDS if not env.custom_fields.get(k)}
     for it in plan.categories:
         if it.status not in WRITE:
             continue
