@@ -446,6 +446,7 @@ class Group:
     variants: list[Item] = field(default_factory=list)
     listed: set = field(default_factory=set)   # combos (frozenset of (attr, val) lower) in the sheet
     wanted: dict = field(default_factory=dict)  # attr lower -> (attr name, {val lower: val name})
+    freed: list = field(default_factory=list)   # variant ids archived by this upload (their codes are free)
 
 
 @dataclass
@@ -459,6 +460,7 @@ class Plan:
     warnings: list[str] = field(default_factory=list)
     archive_unlisted: bool = True
     arabic: bool = False
+    replace_attributes: bool = False    # existing products get exactly the file's attribute lines
     done: bool = False
 
     @property
@@ -663,9 +665,11 @@ def diff(item: Item, current: dict | None, fname: str, new, shown: str, label: s
 # --------------------------------------------------------------------------- #
 # Planning (read-only)
 # --------------------------------------------------------------------------- #
-def build_plan(odoo, book: Book, archive_unlisted: bool = True, arabic: bool = True) -> Plan:
+def build_plan(odoo, book: Book, archive_unlisted: bool = True, arabic: bool = True,
+               replace_attributes: bool = False) -> Plan:
     env = Env(odoo)
-    plan = Plan(book, env, archive_unlisted=archive_unlisted, arabic=bool(arabic and env.ar_lang))
+    plan = Plan(book, env, archive_unlisted=archive_unlisted, arabic=bool(arabic and env.ar_lang),
+                replace_attributes=replace_attributes)
     plan_categories(plan)
     plan_attributes(plan)
     plan_products(plan)
@@ -1522,12 +1526,20 @@ def plan_variants(plan: Plan):
                 if a in have:
                     present = {val_name.get(i, (None, None))[1] for i in have[a]["value_ids"]}
                     add = [vk for vk in vals if vk not in present]
-                    if add:
+                    if plan.replace_attributes and present != set(vals):
+                        ops.append(("set", have[a]["id"], a, list(vals)))
+                        li.changes.append(f"{aname}: now exactly {', '.join(vals.values())}")
+                    elif add:
                         ops.append(("add", have[a]["id"], a, add))
                         li.changes.append(f"{aname}: + {', '.join(vals[k] for k in add)}")
                 else:
                     ops.append(("new", None, a, list(vals)))
                     li.changes.append(f"New line {aname}: {', '.join(vals.values())}")
+            if plan.replace_attributes and not problems:
+                for a_key, ln in have.items():
+                    if a_key not in g.wanted:
+                        ops.append(("del", ln["id"], a_key, []))
+                        li.changes.append(f"Remove line {m2o_name(ln['attribute_id'])}")
             if problems:
                 li.fail("; ".join(problems))
                 for v in g.variants:
@@ -1540,7 +1552,7 @@ def plan_variants(plan: Plan):
                     li.note("Odoo will regenerate this product's variants")
             # combos Odoo will have after the change
             all_vals: dict[str, set] = {}
-            for ln in existing_lines:
+            for ln in ([] if plan.replace_attributes else existing_lines):
                 a = attr_name.get(m2o_id(ln["attribute_id"]))
                 all_vals.setdefault(a, set()).update(val_name.get(i, (None, None))[1] for i in ln["value_ids"])
             for a, (_, vals) in g.wanted.items():
@@ -1554,6 +1566,8 @@ def plan_variants(plan: Plan):
                 unlisted = max(total - len(g.listed), 0)
             else:                       # nothing regenerated: only active variants that aren't listed
                 unlisted = sum(1 for c in current_variants if c not in g.listed)
+            if g.listed and plan.archive_unlisted:
+                g.freed = [p["id"] for c, p in current_variants.items() if c not in g.listed]
             if g.listed and plan.archive_unlisted and unlisted:
                 li.data["extra_write"] = True
                 li.note(f"{unlisted} combination(s) not in the Variants sheet will be archived")
@@ -1611,6 +1625,7 @@ def plan_variants(plan: Plan):
     # (codes moving along, e.g. 06 -> 07 -> 08); otherwise the upload would leave two products with it.
     renamed = {v.rec_id for g in groups.values() for v in g.variants
                if v.status not in (ERROR, SKIP) and v.rec_id and v.data.get("write_ref")}
+    renamed |= {i for g in groups.values() if g.line and g.line.status != ERROR for i in g.freed}
     moved_tmpls = {it.rec_id for it in plan.products if it.status not in (ERROR, SKIP) and it.rec_id
                    and "default_code" in it.vals}
     renamed |= {p["id"] for ps in env.pp_by_ref.values() for p in ps if m2o_id(p["product_tmpl_id"]) in moved_tmpls}
@@ -1858,6 +1873,10 @@ def apply_plan(odoo, plan: Plan, progress=None) -> None:
                         raise Missing("an attribute value was not created")
                     if kind == "new":
                         cmds.append((0, 0, {"attribute_id": attr_ids[a], "value_ids": [(6, 0, vids)]}))
+                    elif kind == "del":
+                        cmds.append((2, line_id))
+                    elif kind == "set":
+                        cmds.append((1, line_id, {"value_ids": [(6, 0, vids)]}))
                     else:
                         cmds.append((1, line_id, {"value_ids": [(4, i) for i in vids]}))
                 if cmds:

@@ -167,8 +167,13 @@ class FakeOdoo:
             elif cmd[0] == 1:
                 ln = next(l for l in self.db["product.template.attribute.line"] if l["id"] == cmd[1])
                 for c in cmd[2]["value_ids"]:
-                    if c[1] not in ln["value_ids"]:
+                    if c[0] == 6:
+                        ln["value_ids"] = list(c[2])
+                    elif c[1] not in ln["value_ids"]:
                         ln["value_ids"].append(c[1])
+            elif cmd[0] == 2:
+                self.db["product.template.attribute.line"] = [
+                    l for l in self.db["product.template.attribute.line"] if l["id"] != cmd[1]]
         self._regen(tmpl)
 
     def _ptav(self, tmpl_id, vid):
@@ -191,6 +196,7 @@ class FakeOdoo:
         bare = [p for p in variants if not p["product_template_attribute_value_ids"] and p["active"]]
         for c in combos:
             if c in have:
+                have[c]["active"] = True        # Odoo restores the archived variant of a valid combination
                 continue
             if bare:
                 p = bare.pop()
@@ -202,6 +208,10 @@ class FakeOdoo:
                      "product_template_attribute_value_ids": sorted(c)})
         for p in bare:
             p["active"] = False
+        valid = set(combos)
+        for p in variants:              # like Odoo: variants of combinations that no longer exist are archived
+            if p["product_template_attribute_value_ids"] and frozenset(p["product_template_attribute_value_ids"]) not in valid:
+                p["active"] = False
 
     def _computed(self, model, rec):
         rec = dict(rec)
@@ -615,6 +625,31 @@ def test_restore_archived():
     live = sorted(p["default_code"] for p in odoo.db["product.product"] if p["active"] and p["default_code"])
     assert [c for c in live if c.startswith("S-")] == ["S-1", "S-2"], live
     print("archived variants restored: ok")
+    # replace mode: the product gets exactly the file's attribute (old line removed, old variants archived)
+    w = Workbook(); ws = w.active; ws.title = "Products List"
+    ws.append(["Product Name", "Internal Reference", "Product Type", "Sale Unit of Measure"])
+    ws.append(["Seamless pipe", None, "Goods", "Units"])
+    a = w.create_sheet("Attributes"); a.append(["Odoo Attribute", "Odoo Value"])
+    a.append(["Pipe size", "1in"]); a.append(["Pipe size", "2in"])
+    vs = w.create_sheet("Variants")
+    vs.append(["Template Ref", "Product Template", "Variant Internal Reference", "Attribute 1", "Value 1"])
+    vs.append(["T1", "Seamless pipe", "S-1", "Pipe size", "1in"]); vs.append(["T1", "Seamless pipe", "N-2", "Pipe size", "2in"])
+    b = io.BytesIO(); w.save(b)
+    bk = core.read_workbook(b.getvalue())
+    plain = core.build_plan(odoo, bk)
+    assert any(g.line and "Remove" not in " ".join(g.line.changes) for g in plain.groups.values())
+    plan = core.build_plan(odoo, bk, replace_attributes=True)
+    li = next(g.line for g in plan.groups.values() if g.line)
+    assert li.status == core.UPDATE and any("Remove line Pipe Size X" in c for c in li.changes), (li.status, li.changes, li.message)
+    vs_ = [x for g in plan.groups.values() for x in g.variants]
+    assert all(x.status != core.ERROR for x in vs_), [(x.label, x.message) for x in vs_]   # S-1 moves to the new variant
+    core.apply_plan(odoo, plan)
+    tid = next(t["id"] for t in odoo.db["product.template"] if t["name"] == "Seamless pipe")
+    live = sorted(p["default_code"] for p in odoo.db["product.product"] if p["active"] and p["product_tmpl_id"][0] == tid)
+    assert live == ["N-2", "S-1"], live
+    again = core.build_plan(odoo, core.read_workbook(b.getvalue()), replace_attributes=True)
+    assert all(x.status in (core.SAME, core.SKIP) for g in again.groups.values() for x in ([g.line] if g.line else []) + g.variants)
+    print("replace attributes: ok")
 
 
 if __name__ == "__main__":
