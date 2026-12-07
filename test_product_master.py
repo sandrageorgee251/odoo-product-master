@@ -584,6 +584,15 @@ def test_codes_moving():
     names = {t["id"]: t["name"] for t in odoo.db["product.template"]}
     codes = {names[p["product_tmpl_id"][0]]: p["default_code"] for p in odoo.db["product.product"] if p["active"]}
     assert codes["New item"] == "C-1" and codes["Old item"] == "C-2", codes
+    # the same code on two products today: the one with the exact name is meant, the other gets its new code
+    for t in odoo.db["product.product"]:
+        if t["default_code"] == "C-2":
+            t["default_code"] = "C-1"
+    plan = core.build_plan(odoo, core.read_workbook(b.getvalue()))
+    assert all(i.status != core.ERROR for i in plan.products), [(i.label, i.message) for i in plan.products]
+    core.apply_plan(odoo, plan)
+    codes = {names[p["product_tmpl_id"][0]]: p["default_code"] for p in odoo.db["product.product"] if p["active"]}
+    assert codes["New item"] == "C-1" and codes["Old item"] == "C-2", codes
     assert core.vkey("10 mm") == core.vkey("10MM") and core.vkey("3'' * 1''") == core.vkey('3" *1"')
     assert core.vkey("10 mm") != core.vkey("100 mm")
     print("codes moving between products: ok")
