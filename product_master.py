@@ -1120,6 +1120,10 @@ def plan_products(plan: Plan):
                 # the code is on another product today (codes being renumbered): the product with
                 # exactly this name is the one meant, never rename the other one
                 tmpl_ids, how = by_name, "name"
+            elif len(tmpl_ids) > 1 and len(tmpl_ids & by_name) == 1:
+                # the code is on this product and also on another one (whose code is being
+                # renumbered): the product with exactly this name is the one meant
+                tmpl_ids, how = tmpl_ids & by_name, "name"
         elif barcode and barcode in env.pp_by_barcode:
             tmpl_ids = {m2o_id(p["product_tmpl_id"]) for p in env.pp_by_barcode[barcode]}
             how = "Barcode"
